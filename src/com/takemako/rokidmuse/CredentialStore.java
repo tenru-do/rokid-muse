@@ -73,18 +73,103 @@ final class CredentialStore {
     }
 
     synchronized boolean isCompactDisplay() {
-        JSONObject prefs = readJson("prefs.json");
-        return prefs != null && "compact".equals(prefs.optString("display_mode", "fullscreen"));
+        return isCompactHud();
+    }
+
+    synchronized boolean isCompactHud() {
+        return !"full".equals(getDisplayArea());
     }
 
     synchronized void setCompactDisplay(boolean compact) {
+        setDisplayArea(compact ? "lower" : "full");
+    }
+
+    synchronized String getDisplayArea() {
+        JSONObject prefs = readJson("prefs.json");
+        String area = prefs == null ? "" : prefs.optString("display_area", "");
+        if ("full".equals(area) || "lower".equals(area) || "upper".equals(area)) return area;
+        if (prefs != null && "fullscreen".equals(prefs.optString("display_mode", ""))) return "full";
+        return "lower";
+    }
+
+    synchronized void setDisplayArea(String area) {
+        if (!"full".equals(area) && !"upper".equals(area)) area = "lower";
         try {
             JSONObject prefs = readJson("prefs.json");
             if (prefs == null) prefs = new JSONObject();
-            prefs.put("display_mode", compact ? "compact" : "fullscreen");
+            prefs.put("display_area", area);
+            prefs.put("display_mode", "full".equals(area) ? "fullscreen" : "compact");
             writeJson("prefs.json", prefs);
         } catch (Exception ignored) {
         }
+    }
+
+    synchronized boolean isFullBody() {
+        JSONObject prefs = readJson("prefs.json");
+        return prefs != null && prefs.optBoolean("full_body", false);
+    }
+
+    synchronized void setFullBody(boolean fullBody) {
+        try {
+            JSONObject prefs = readJson("prefs.json");
+            if (prefs == null) prefs = new JSONObject();
+            prefs.put("full_body", fullBody);
+            writeJson("prefs.json", prefs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    synchronized int getNavDisplayMode() {
+        JSONObject prefs = readJson("prefs.json");
+        int mode = prefs == null ? 0 : prefs.optInt("nav_display", 0);
+        int version = prefs == null ? 2 : prefs.optInt("nav_display_version", 1);
+        if (version < 2) {
+            // Old Muse values: 0 text, 1 small, 2 large, 3 overview.
+            mode = mode <= 0 ? 0 : Math.min(2, mode - 1);
+            try {
+                if (prefs == null) prefs = new JSONObject();
+                prefs.put("nav_display", mode);
+                prefs.put("nav_display_version", 2);
+                writeJson("prefs.json", prefs);
+            } catch (Exception ignored) {
+            }
+        }
+        return mode < 0 || mode > 2 ? 0 : mode;
+    }
+
+    synchronized void setNavDisplayMode(int mode) {
+        if (mode < 0 || mode > 2) mode = 0;
+        try {
+            JSONObject prefs = readJson("prefs.json");
+            if (prefs == null) prefs = new JSONObject();
+            prefs.put("nav_display", mode);
+            prefs.put("nav_display_version", 2);
+            writeJson("prefs.json", prefs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    synchronized int getNavDetailLevel() {
+        JSONObject prefs = readJson("prefs.json");
+        int level = prefs == null ? 1 : prefs.optInt("nav_detail", 1);
+        return Math.max(0, Math.min(2, level));
+    }
+
+    synchronized void setNavDetailLevel(int level) {
+        if (level < 0 || level > 2) level = 1;
+        try {
+            JSONObject prefs = readJson("prefs.json");
+            if (prefs == null) prefs = new JSONObject();
+            prefs.put("nav_detail", level);
+            writeJson("prefs.json", prefs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    static String navDetailLabel(int level) {
+        if (level <= 0) return "簡潔";
+        if (level >= 2) return "詳しく";
+        return "標準";
     }
 
     synchronized String getAmbientMode() {

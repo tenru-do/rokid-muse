@@ -94,8 +94,17 @@ final class LokiHealthClient {
         return null;
     }
 
+    JSONObject postJson(String path, String json) {
+        if (!"recorder_photo".equals(path) || json == null) return null;
+        return postToHosts(path, json, "application/json; charset=UTF-8", 15000);
+    }
+
     JSONObject postForm(String path, String form) {
         if (!"media_seek".equals(path) || form == null) return null;
+        return postToHosts(path, form, "application/x-www-form-urlencoded; charset=UTF-8", 5000);
+    }
+
+    private JSONObject postToHosts(String path, String body, String contentType, int readTimeoutMs) {
         String token = store.loadLokiBridgeToken();
         if (token.length() < 16) return null;
         LinkedHashSet<String> preferred = new LinkedHashSet<>();
@@ -103,7 +112,7 @@ final class LokiHealthClient {
         addHost(preferred, store.loadLokiPhoneHost());
         addHost(preferred, wifiGateway());
         for (String host : preferred) {
-            JSONObject json = postFormToHost(host, token, path, form);
+            JSONObject json = postToHost(host, token, path, body, contentType, readTimeoutMs);
             if (json != null) {
                 cachedHost = host;
                 store.saveLokiPhoneHost(host);
@@ -113,7 +122,7 @@ final class LokiHealthClient {
         for (String host : hostCandidates()) {
             if (preferred.contains(host)) continue;
             if (!probeHost(host)) continue;
-            JSONObject json = postFormToHost(host, token, path, form);
+            JSONObject json = postToHost(host, token, path, body, contentType, readTimeoutMs);
             if (json != null) {
                 cachedHost = host;
                 store.saveLokiPhoneHost(host);
@@ -137,7 +146,7 @@ final class LokiHealthClient {
         String name = split < 0 ? path : path.substring(0, split);
         String query = split < 0 ? "" : path.substring(split + 1);
         if (!name.matches(
-                "health|weather|today|schedule|news|mail|morning|transit|radio_state|media_sessions|navigation_places|navigation_start|navigation_action|navigation_routes|navigation_hud|navigation_calendar")) {
+                "health|weather|today|schedule|news|mail|morning|transit|radio_state|media_sessions|navigation_places|navigation_start|navigation_action|navigation_routes|navigation_hud|navigation_calendar|photo_import|photo_deletions")) {
             return false;
         }
         return query.isEmpty() || query.matches("[A-Za-z0-9_=&%+.,:*-]{0,500}");
@@ -182,7 +191,8 @@ final class LokiHealthClient {
         }
     }
 
-    private JSONObject postFormToHost(String host, String token, String path, String form) {
+    private JSONObject postToHost(
+            String host, String token, String path, String body, String contentType, int readTimeoutMs) {
         HttpsURLConnection conn = null;
         try {
             String pin = resolvePin(host, token);
@@ -191,13 +201,12 @@ final class LokiHealthClient {
             conn = (HttpsURLConnection) url.openConnection();
             pinHttps(conn, pin);
             conn.setConnectTimeout(1800);
-            conn.setReadTimeout(5000);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("X-Roki-Token", token);
-            conn.setRequestProperty(
-                    "Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
-            byte[] bytes = form.getBytes(StandardCharsets.UTF_8);
+            conn.setRequestProperty("Content-Type", contentType);
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             OutputStream out = conn.getOutputStream();
             out.write(bytes);
             out.close();

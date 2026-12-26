@@ -100,6 +100,170 @@ final class LokiSecretary {
         return out.toString().trim();
     }
 
+    static String navHud(JSONObject transit, int detail) {
+        if (transit == null || !transit.optBoolean("navigationActive", false)) return "";
+        String instruction = transit.optString("instruction", "").trim();
+        String extra = transit.optString("detail", "").trim();
+        String distance = transit.optString("nextDistance", "").trim();
+        String arrival = transit.optString("arrival", "").trim();
+        if (arrival.isEmpty()) arrival = transit.optString("routeArrival", "").trim();
+        String remainingDistance = transit.optString("totalRemainingDistance", "").trim();
+        String remainingDuration = transit.optString("totalRemainingDuration", "").trim();
+        String destination = compactDestination(transit.optString("routeDestination", "").trim());
+        if (destination.isEmpty()) destination = compactDestination(transit.optString("destination", "").trim());
+        String road = transit.optString("currentRoad", "").trim();
+        String nextInstruction = transit.optString("afterNextInstruction", "").trim();
+        String nextDistance = transit.optString("afterNextDistance", "").trim();
+        String nextDuration = transit.optString("afterNextDuration", "").trim();
+        String mode = transit.optString("routeMode", "").trim();
+        String phase = transit.optString("phase", "").trim();
+        String segment = transit.optString("segmentDestination", "").trim();
+        String transport = transit.optString("transportSummary", "").trim();
+        double speed = transit.optDouble("speed", -1.0);
+        long locationTime = transit.optLong("locationTime", 0L);
+        boolean speedUsable = locationTime <= 0L || System.currentTimeMillis() - locationTime <= 180000L;
+        String speedLabel = speed < 0.0 || !speedUsable
+                ? "-- km/h"
+                : speed * 3.6 < 10.0
+                        ? String.format(Locale.JAPAN, "%.1f km/h", speed * 3.6)
+                        : String.format(Locale.JAPAN, "%.0f km/h", speed * 3.6);
+        StringBuilder out = new StringBuilder();
+        String summary = joinSlash(remainingDuration, remainingDistance, arrival);
+        if (!summary.isEmpty()) out.append("最終 ").append(summary);
+        if (!destination.isEmpty()) appendLine(out, "目的地 " + destination);
+        if ("bicycling".equals(mode)) {
+            String metric = distance.isEmpty() ? "距離確認中" : distance + "先";
+            appendLine(out, (distanceLooksSoon(distance) ? "まもなく：" : "次：") + limit(chooseInstruction(instruction, extra, distance), 36));
+            appendLine(out, metric + "  " + speedLabel);
+        } else {
+            if (!transport.isEmpty()) appendLine(out, limit(transport, 30));
+            else {
+                String next = distance.isEmpty() ? (segment.isEmpty() ? "" : segment) : distance;
+                String first = next.isEmpty() ? speedLabel : "次 " + limit(next, 16) + "  " + speedLabel;
+                appendLine(out, first);
+            }
+            String guidance = chooseInstruction(instruction, extra, distance);
+            if (!road.isEmpty()
+                    && !guidance.contains(road)
+                    && (guidance.contains("進む") || guidance.contains("直進"))) {
+                guidance = "現 " + limit(road, 10);
+            }
+            if (!guidance.isEmpty() && !guidance.equals(arrival)) appendLine(out, limit(guidance, 52));
+            if (detail >= 1 && !extra.isEmpty() && !extra.equals(instruction) && !extra.equals(guidance)) {
+                appendLine(out, limit(extra, 48));
+            }
+        }
+        if (detail >= 1 && (!nextInstruction.isEmpty() || !nextDistance.isEmpty() || !nextDuration.isEmpty())) {
+            String following = joinSlash(nextDistance, nextDuration);
+            if (!nextInstruction.isEmpty()) {
+                following = following.isEmpty()
+                        ? limit(nextInstruction, 32)
+                        : following + " " + limit(nextInstruction, 32);
+            }
+            if (!following.isEmpty()) appendLine(out, following);
+        }
+        JSONObject journey = transit.optJSONObject("journey");
+        if (journey != null) {
+            String ride = journey.optString("rideHeading", "").trim();
+            if (ride.isEmpty()) ride = journey.optString("heading", "").trim();
+            if (!ride.isEmpty()) appendLine(out, limit(ride, 36));
+            String action = journey.optString("action", "").trim();
+            if (!action.isEmpty()) appendLine(out, limit(action, 28));
+        }
+        if (detail >= 2) {
+            if (!road.isEmpty() && out.indexOf(road) < 0) appendLine(out, "現在 " + limit(road, 18));
+            if (!mode.isEmpty()) {
+                appendLine(out, modeLabel(mode) + (phase.isEmpty() ? "" : "  " + phaseLabel(phase)));
+            }
+            if (!segment.isEmpty() && transport.isEmpty()) appendLine(out, "区間 " + limit(segment, 18));
+        }
+        return out.toString().trim();
+    }
+
+    private static String chooseInstruction(String primary, String secondary, String distance) {
+        String chosen = primary;
+        if (looksLikeAction(secondary) && !looksLikeAction(primary)) chosen = secondary;
+        if (chosen.isEmpty()) chosen = secondary;
+        if (!distance.isEmpty() && chosen.startsWith(distance)) {
+            chosen = chosen.substring(distance.length()).replaceFirst("^[\\s・·,、:：\\-]+", "").trim();
+        }
+        if ("Googleマップ画面共有".equals(chosen) || "MAP ナビゲーション".equals(chosen)) return "";
+        return chosen;
+    }
+
+    private static boolean looksLikeAction(String value) {
+        return value != null
+                && value.matches("(?is).*(?:進む|直進|右折|左折|曲が|方向|方面|乗換|乗り換え|下車|降り|乗車|出口|到着しました).*");
+    }
+
+    private static boolean distanceLooksSoon(String distance) {
+        if (distance == null || distance.isEmpty()) return false;
+        try {
+            String digits = distance.replaceAll("[^0-9.]", "");
+            if (digits.isEmpty()) return false;
+            double value = Double.parseDouble(digits);
+            if (distance.contains("km")) value *= 1000.0;
+            return value <= 30.0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String compactDestination(String text) {
+        if (text == null) return "";
+        String value = text.trim().replaceFirst("(?s)[\\r\\n].*$", "");
+        value = value.replaceFirst("[\\s,、（(]*〒.*$", "").trim();
+        return limit(value, 22);
+    }
+
+    private static String joinSlash(String... parts) {
+        StringBuilder out = new StringBuilder();
+        for (String part : parts) {
+            if (part == null || part.trim().isEmpty()) continue;
+            if (out.length() > 0) out.append('/');
+            out.append(part.trim());
+        }
+        return out.toString();
+    }
+
+    private static void appendLine(StringBuilder out, String line) {
+        if (line == null || line.isEmpty()) return;
+        if (out.length() > 0) out.append('\n');
+        out.append(line);
+    }
+
+    private static String joinParts(String... parts) {
+        StringBuilder out = new StringBuilder();
+        for (String part : parts) {
+            if (part == null || part.trim().isEmpty()) continue;
+            if (out.length() > 0) out.append(" / ");
+            out.append(part.trim());
+        }
+        return out.toString();
+    }
+
+    private static String limit(String text, int max) {
+        if (text == null) return "";
+        String value = text.trim();
+        return value.length() <= max ? value : value.substring(0, max - 1) + "…";
+    }
+
+    private static String modeLabel(String mode) {
+        if ("walking".equals(mode)) return "徒歩";
+        if ("bicycling".equals(mode)) return "自転車";
+        if ("driving".equals(mode)) return "車";
+        if ("transit".equals(mode)) return "公共交通";
+        return mode;
+    }
+
+    private static String phaseLabel(String phase) {
+        if ("FIRST_MILE".equals(phase)) return "駅まで";
+        if ("BOARDING".equals(phase)) return "乗車待ち";
+        if ("TRANSIT_LEG".equals(phase)) return "乗車中";
+        if ("LAST_MILE".equals(phase)) return "駅から";
+        return phase;
+    }
+
     static String navDetail(JSONObject transit, JSONObject weather) {
         if (transit == null) return "ナビと交通をまだ取得できていません。スマホのロキ接続を確認してください。";
         StringBuilder out = new StringBuilder("【ナビと交通】\n");

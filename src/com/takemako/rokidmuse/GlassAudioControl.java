@@ -246,12 +246,13 @@ final class GlassAudioControl {
                                                         target = Math.max(0, target);
                                                     }
                                                     controls.seekTo(target);
+                                                    int seconds = (int) Math.round(Math.abs(delta) / 1000.0);
                                                     finish(
                                                             callback,
                                                             finished,
                                                             browser,
                                                             true,
-                                                            (delta > 0 ? "30秒先へ" : "30秒戻す")
+                                                            (delta > 0 ? seconds + "秒先へ" : seconds + "秒戻す")
                                                                     + "操作を送りました。"
                                                                     + suffix(title));
                                                     return;

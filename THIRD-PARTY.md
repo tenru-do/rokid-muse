@@ -18,3 +18,8 @@ It builds upon and references the following open-source projects and libraries:
 - **OkHttp 3.14.9** (`com.squareup.okhttp3:okhttp:3.14.9`) — Apache License 2.0
 - **Okio 1.17.2** (`com.squareup.okio:okio:1.17.2`) — Apache License 2.0
 - **BouncyCastle Provider 1.78.1** (`org.bouncycastle:bcprov-jdk18on:1.78.1`) — MIT License
+
+## 4. OpenStreetMap
+- Map tiles: https://tile.openstreetmap.org
+- Attribution: © OpenStreetMap contributors
+- License: Open Data Commons Open Database License (ODbL)

@@ -13,4 +13,7 @@ loki-bridge-pin
 loki-phone-host
 loki-custom-instructions.txt
 loki-read-settings.json
+keep-export/
+keep-console-token
+keep-phone.json
 .DS_Store

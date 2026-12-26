@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.takemako.rokidmuse"
-    android:versionCode="10039"
-    android:versionName="0.2.38-play-stop">
+    android:versionCode="10050"
+    android:versionName="0.2.49-info-fit">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="31" />
 

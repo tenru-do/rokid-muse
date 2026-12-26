@@ -20,6 +20,7 @@ final class VoiceRecorder {
         void onRecordLevel(float level);
         void onRecordDone(byte[] wavBytes, float seconds, boolean ambient);
         void onAmbientQuiet();
+        void onConversationIdle();
         void onRecordError(String message);
     }
 
@@ -27,6 +28,7 @@ final class VoiceRecorder {
     private volatile boolean recording;
     private volatile boolean cancelled;
     private volatile boolean ambientTake;
+    private volatile boolean conversationTake;
     private volatile int takeMaxBytes = MAX_BYTES;
     private Thread thread;
 
@@ -39,17 +41,22 @@ final class VoiceRecorder {
     }
 
     synchronized void start() {
-        begin(MAX_BYTES, false);
+        begin(MAX_BYTES, false, false);
     }
 
     synchronized void startAmbient() {
-        begin(SAMPLE_RATE * 2 * 8, true);
+        begin(SAMPLE_RATE * 2 * 8, true, false);
     }
 
-    private synchronized void begin(int maxBytes, boolean ambient) {
+    synchronized void startConversation() {
+        begin(SAMPLE_RATE * 2 * 12, false, true);
+    }
+
+    private synchronized void begin(int maxBytes, boolean ambient, boolean conversation) {
         if (recording) return;
-        takeMaxBytes = Math.max(MIN_BYTES, Math.min(MAX_BYTES, maxBytes));
+        takeMaxBytes = Math.max(MIN_BYTES, Math.min(SAMPLE_RATE * 2 * 15, maxBytes));
         ambientTake = ambient;
+        conversationTake = conversation;
         recording = true;
         cancelled = false;
         thread = new Thread(this::recordLoop, "muse-recorder");
@@ -89,6 +96,10 @@ final class VoiceRecorder {
             ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 4);
             byte[] chunk = new byte[3200]; // 100ms
             int peakAbs = 0;
+            boolean conversation = conversationTake;
+            boolean heardSpeech = false;
+            long startedAt = System.currentTimeMillis();
+            long lastVoiceAt = startedAt;
             audioRecord.startRecording();
 
             while (recording && pcmOut.size() < takeMaxBytes) {
@@ -98,6 +109,22 @@ final class VoiceRecorder {
                     int chunkPeak = computePeak(chunk, read);
                     if (chunkPeak > peakAbs) peakAbs = chunkPeak;
                     listener.onRecordLevel(computeRms(chunk, read));
+                    if (conversation) {
+                        long now = System.currentTimeMillis();
+                        if (chunkPeak >= 700) {
+                            heardSpeech = true;
+                            lastVoiceAt = now;
+                        }
+                        long spokenMs = pcmOut.size() * 1000L / (SAMPLE_RATE * 2);
+                        if (heardSpeech && spokenMs >= 900L && now - lastVoiceAt >= 1100L) {
+                            recording = false;
+                            break;
+                        }
+                        if (!heardSpeech && now - startedAt >= 8000L) {
+                            recording = false;
+                            break;
+                        }
+                    }
                 } else if (read < 0) {
                     Log.w(TAG, "AudioRecord read error: " + read);
                     break;
@@ -113,6 +140,10 @@ final class VoiceRecorder {
             if (cancelled) return;
             boolean ambient = ambientTake;
             byte[] pcm = pcmOut.toByteArray();
+            if (conversationTake && (!heardSpeech || pcm.length < MIN_BYTES || peakAbs < 10)) {
+                listener.onConversationIdle();
+                return;
+            }
             if (pcm.length < MIN_BYTES || peakAbs < 10) {
                 if (ambient) {
                     listener.onAmbientQuiet();

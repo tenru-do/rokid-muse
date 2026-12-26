@@ -36,6 +36,7 @@ final class MuseHudView extends View {
     private Mode mode = Mode.BOOT;
     private float micLevel = 0f;
     private MuseAvatar.Pack avatar;
+    private boolean fullBody;
     private long modeChangedAt = SystemClock.uptimeMillis();
 
     MuseHudView(Context context) {
@@ -64,6 +65,13 @@ final class MuseHudView extends View {
         invalidate();
     }
 
+    void setFullBody(boolean fullBody) {
+        if (this.fullBody != fullBody) {
+            this.fullBody = fullBody;
+            invalidate();
+        }
+    }
+
     boolean hasSyncedAvatar() {
         return avatar != null && (avatar.still != null || (avatar.idle != null && avatar.idle.length > 0));
     }
@@ -83,9 +91,10 @@ final class MuseHudView extends View {
         int w = getWidth();
         int h = getHeight();
         Bitmap measure = (clip != null && clip.length > 0 && clip[0] != null) ? clip[0] : still;
-        float scale = Math.min(w / (float) measure.getWidth(), h / (float) measure.getHeight());
-        float dw = measure.getWidth() * scale;
-        float dh = measure.getHeight() * scale;
+        Rect crop = cropFor(measure);
+        float scale = Math.min(w / (float) crop.width(), h / (float) crop.height());
+        float dw = crop.width() * scale;
+        float dh = crop.height() * scale;
         float left = (w - dw) / 2f + motionShiftX();
         float top = (h - dh) / 2f + motionBob() + reactLift();
         dstRect.set(left, top, left + dw, top + dh);
@@ -109,9 +118,19 @@ final class MuseHudView extends View {
 
     private void drawFrame(Canvas c, Bitmap frame, int alpha) {
         if (frame == null || alpha <= 0) return;
-        srcRect.set(0, 0, frame.getWidth(), frame.getHeight());
+        srcRect.set(cropFor(frame));
         bmpPaint.setAlpha(alpha);
         c.drawBitmap(frame, srcRect, dstRect, bmpPaint);
+    }
+
+    private Rect cropFor(Bitmap frame) {
+        Rect crop = new Rect(0, 0, frame.getWidth(), frame.getHeight());
+        if (fullBody || frame.getHeight() <= frame.getWidth() * 1.15f) return crop;
+        int faceH = Math.max(1, Math.round(frame.getHeight() * 0.34f));
+        int faceW = Math.max(1, Math.round(frame.getWidth() * 0.62f));
+        int left = Math.max(0, (frame.getWidth() - faceW) / 2);
+        crop.set(left, 0, Math.min(frame.getWidth(), left + faceW), Math.min(frame.getHeight(), faceH));
+        return crop;
     }
 
     private Bitmap currentStill() {
