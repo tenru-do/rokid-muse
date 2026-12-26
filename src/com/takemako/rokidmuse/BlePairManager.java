@@ -213,10 +213,14 @@ final class BlePairManager {
                 listener.onPairError("BLE名変更に失敗しました");
                 return;
             }
+            // Official Muse gadget advertising: legacy packet with service UUID +
+            // manufacturer paired-flag, and the MuseGadget name in the scan response.
             AdvertiseData data =
                     new AdvertiseData.Builder()
                             .addServiceUuid(new ParcelUuid(SERVICE))
                             .addManufacturerData(65535, new byte[] {0})
+                            .setIncludeDeviceName(false)
+                            .setIncludeTxPowerLevel(false)
                             .build();
             AdvertiseData scan = new AdvertiseData.Builder().setIncludeDeviceName(true).build();
             AdvertiseSettings settings =

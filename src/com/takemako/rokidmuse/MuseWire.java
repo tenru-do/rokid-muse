@@ -69,8 +69,17 @@ final class MuseWire {
         return b(fieldNum, str.getBytes(StandardCharsets.UTF_8));
     }
 
+    static final int SERVICE_DAEMON = 0;
+    static final int SERVICE_GADGET = 6;
+
     static byte[] envelope(int streamId, int kind, byte[] body) {
-        return b(2, Noise.concat(v(1, streamId), b(kind, body)));
+        return envelope(SERVICE_DAEMON, streamId, kind, body);
+    }
+
+    static byte[] envelope(int service, int streamId, int kind, byte[] body) {
+        byte[] frame = Noise.concat(v(1, streamId), b(kind, body));
+        if (service == SERVICE_DAEMON) return b(2, frame);
+        return Noise.concat(v(1, service), b(2, frame));
     }
 
     static byte[] request(
@@ -80,6 +89,17 @@ final class MuseWire {
             boolean end,
             List<String[]> headers,
             String method) {
+        return request(streamId, path, body, end, headers, method, SERVICE_DAEMON);
+    }
+
+    static byte[] request(
+            int streamId,
+            String path,
+            byte[] body,
+            boolean end,
+            List<String[]> headers,
+            String method,
+            int service) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try {
             out.write(s(1, method));
@@ -97,7 +117,7 @@ final class MuseWire {
             }
         } catch (IOException ignored) {
         }
-        return envelope(streamId, 2, out.toByteArray());
+        return envelope(service, streamId, 2, out.toByteArray());
     }
 
     static byte[] bodyChunk(int streamId, byte[] data, boolean end) {

@@ -18,13 +18,16 @@ final class VoiceRecorder {
 
     interface Listener {
         void onRecordLevel(float level);
-        void onRecordDone(byte[] wavBytes, float seconds);
+        void onRecordDone(byte[] wavBytes, float seconds, boolean ambient);
+        void onAmbientQuiet();
         void onRecordError(String message);
     }
 
     private final Listener listener;
     private volatile boolean recording;
     private volatile boolean cancelled;
+    private volatile boolean ambientTake;
+    private volatile int takeMaxBytes = MAX_BYTES;
     private Thread thread;
 
     VoiceRecorder(Listener listener) {
@@ -36,7 +39,17 @@ final class VoiceRecorder {
     }
 
     synchronized void start() {
+        begin(MAX_BYTES, false);
+    }
+
+    synchronized void startAmbient() {
+        begin(SAMPLE_RATE * 2 * 8, true);
+    }
+
+    private synchronized void begin(int maxBytes, boolean ambient) {
         if (recording) return;
+        takeMaxBytes = Math.max(MIN_BYTES, Math.min(MAX_BYTES, maxBytes));
+        ambientTake = ambient;
         recording = true;
         cancelled = false;
         thread = new Thread(this::recordLoop, "muse-recorder");
@@ -78,8 +91,8 @@ final class VoiceRecorder {
             int peakAbs = 0;
             audioRecord.startRecording();
 
-            while (recording && pcmOut.size() < MAX_BYTES) {
-                int read = audioRecord.read(chunk, 0, Math.min(chunk.length, MAX_BYTES - pcmOut.size()));
+            while (recording && pcmOut.size() < takeMaxBytes) {
+                int read = audioRecord.read(chunk, 0, Math.min(chunk.length, takeMaxBytes - pcmOut.size()));
                 if (read > 0) {
                     pcmOut.write(chunk, 0, read);
                     int chunkPeak = computePeak(chunk, read);
@@ -98,9 +111,17 @@ final class VoiceRecorder {
             recording = false;
 
             if (cancelled) return;
+            boolean ambient = ambientTake;
             byte[] pcm = pcmOut.toByteArray();
-            if (pcm.length < MIN_BYTES) {
-                listener.onRecordError("録音が短すぎます（もう少し話してください）");
+            if (pcm.length < MIN_BYTES || peakAbs < 10) {
+                if (ambient) {
+                    listener.onAmbientQuiet();
+                    return;
+                }
+                listener.onRecordError(
+                        pcm.length < MIN_BYTES
+                                ? "録音が短すぎます（もう少し話してください）"
+                                : "音声が検出できませんでした（マイク入力ゼロ）");
                 return;
             }
             if ((pcm.length & 1) != 0) {
@@ -110,11 +131,7 @@ final class VoiceRecorder {
             }
             float seconds = pcm.length / (float) (SAMPLE_RATE * 2);
             Log.i(TAG, String.format("Recorded %.2fs (%d bytes, peak=%d)", seconds, pcm.length, peakAbs));
-            if (peakAbs < 10) {
-                listener.onRecordError("音声が検出できませんでした（マイク入力ゼロ）");
-                return;
-            }
-            listener.onRecordDone(wrapWav(pcm), seconds);
+            listener.onRecordDone(wrapWav(pcm), seconds, ambient);
         } catch (SecurityException se) {
             recording = false;
             listener.onRecordError("マイク権限がありません");
@@ -179,7 +196,7 @@ final class VoiceRecorder {
         return Math.min(1.0f, rms * 4.5f);
     }
 
-    private static byte[] wrapWav(byte[] pcm) {
+    static byte[] wrapWav(byte[] pcm) {
         ByteBuffer buf = ByteBuffer.allocate(44 + pcm.length).order(ByteOrder.LITTLE_ENDIAN);
         buf.put("RIFF".getBytes(StandardCharsets.US_ASCII));
         buf.putInt(36 + pcm.length);

@@ -4,11 +4,6 @@
 
 PC や AIUI ランチャーに依存せず、グラスのホーム画面アイコンから直接起動でき、**64×64 ドット絵キャラアニメーション・日本語字幕・外部 TTS（さくらのクラウド AppRun / edge-tts 等）による日本語音声読み上げ** まで 1 本の APK で完結します。
 
-<p align="center">
-  <img src="docs/rokid-muse-ar-launcher.jpg" width="45%" alt="Rokid Glasses ホームランチャーのMuseアイコン" />
-  <img src="docs/rokid-muse-ar-chat.jpg" width="45%" alt="Rokid Glasses 上で動作するMuseのAR表示" />
-</p>
-
 ![RokidMuse Architecture](docs/architecture.png)
 
 ## 主な特徴
@@ -32,6 +27,17 @@ PC や AIUI ランチャーに依存せず、グラスのホーム画面アイ�
 - （任意）日本語読み上げ用 TTS サーバー（`POST /tts` で MP3 を返すエンドポイント）
 
 ---
+
+## クイックスタート（Windows）
+
+JDK 17 と Android SDK を用意し、PowerShell で次を実行します。
+
+```powershell
+.\build.ps1
+.\deploy.ps1
+```
+
+`deploy.ps1` は必要ならビルドし、ADB でインストール、権限付与、SDK トークンのアプリ専用領域への転送、起動まで行います。グラスのシリアルは未指定なら接続中の Rokid Glasses を自動検出します。既存の Rokid Bluetooth 登録は解除しません。
 
 ## クイックスタート（macOS）
 
@@ -71,27 +77,42 @@ chmod 600 ~/.config/muse-gadgets/sdkconfig.sdk_token
 `deploy.sh` は APK インストール・実行時権限付与・ローカル設定のアプリ専用領域（`chmod 600`）への安全な転送・起動まで一括で行います。
 
 ### 5. 初回 BLE ペアリング（スマホ側）
-1. **スマホの「設定」→「Bluetooth」で、既存の Rokid Glasses（`Glasses_XXXX`）の「このデバイスの登録を解除」を実行**（切断のみでは古い GATT キャッシュが残るため必須）
-2. **Muse アプリ** → 設定 → デバイス → 開発者モード ON → **デバイス追加**
-3. 表示された **`MuseGadgetXXXXXX`** をタップして承認し、Wi-Fi 選択では **`Use current connection`** を選択
-4. ペアリング完了後、Rokid の Bluetooth 名は自動で元に戻ります
+1. **Muse アプリ** → 設定 → デバイス → 開発者モード ON → **Allow community devices** → **デバイス追加**
+2. 表示された **`MuseGadgetXXXXXX`** をタップして承認し、Wi-Fi 選択では **`Use current connection`** を選択
+3. ペアリング完了後、Rokid の Bluetooth 名は自動で元に戻ります
+
+既存の Rokid Bluetooth 登録解除は、Hi Rokid 接続を切るため、本人の了承なしには行いません。
 
 ---
 
 ## 操作方法（右テンプルタッチパッド）
+画面構成とボタンは電脳秘書ロキに合わせ、会話相手だけ Muse です。
 ```text
-[ 🎤話す ]   [ ↕読む ]   [ ♪ON ]   [ ☰設定 ]
+CAM  READ  PLAY  BT30  NAV  TOPIC  KEEP  VOICE  SET
 ```
-- **シングルタップ**：選択中のアクションを実行（初期選択は `🎤話す` → 1 タップで録音開始、もう 1 タップで送信）
-- **前後スワイプ**：下部ボタンを 1 つずつ移動（`↕読む` 選択中は会話ログの上下スクロール）
-- **ダブルタップ（戻る）**：スクロール終了／メニューを閉じる／録音キャンセル／読み上げ停止／アプリ終了
-- ※ **長押し（Hi Rokid）** や **カメラボタン** は横取りしません。
+- **シングルタップ**：選択中のアクションを実行（初期選択は `VOICE`）
+- **CAM**：ズームカメラアプリを開きます
+- **READ**：グラスで撮影し、電脳秘書ロキの READ と同じ読み取り方針で Muse に説明を依頼します
+- **PLAY / STOP**：Bluetooth 再生の開始と一時停止。再生中は `STOP` と表示します
+- **BT30**：再生位置を 30 秒送ります
+- **NAV / TOPIC / KEEP / SET**：ナビ、話題と周囲入力、連続撮影、設定を開きます
+- **VOICE**：1 タップで録音開始、もう 1 タップで Muse へ送信します
+- **前後スワイプ**：下部ボタンを 1 つずつ移動
+- **ダブルタップ（戻る）**：メニューを閉じる／録音キャンセル／読み上げ停止／アプリ終了
+- 日時、充電、歩数、カロリー、天気、現在地は上部ではなく下部の情報帯に出ます
+- 周囲の入力は TOPIC または設定から、聴覚・Bluetooth・視覚・両方を切り替えます。Bluetooth は送信元端末の再生音を聞き取り、その内容に反応します
+- 英語の返答は、Muse の音声で読めるときはそのまま再生し、日本語音声しか使えないときは日本語に訳して読み上げます
+- ※ **長押し（Hi Rokid）** や **カメラボタン** は横取りしません
 
 ---
 
-## セキュリティ設計
-- `sdk-token` / `tts-config.json` / `muse-auth.json` はすべてグラス内のアプリ専用領域（`chmod 600`）にのみ保存され、**APK 本体や Git リポジトリには一切含まれません**。
+## セキュリティとプライバシー
+- `sdk-token` / `tts-config.json` / `muse-auth.json` / `bt-relay-token` / Loki 連携トークンはグラス内のアプリ専用領域にのみ保存され、**APK 本体や Git リポジトリには含まれません**。
 - `debug.keystore`・`build/`・`deps/` は `.gitignore` で除外されています。
+- 天気、歩数、カロリー、予定、現在地は、質問への回答用コンテキストとして Muse クラウドへ送られます。メール本文は HUD 表示用で、このコンテキストには含めません。
+- READ と KEEP はグラスのカメラを使います。KEEP の写真はグラス内に保存し、自動では Muse へ送りません。
+- Bluetooth 再生音の中継は同一 LAN 上の共有トークン付き HTTP です。信頼できる自宅 LAN での利用を前提にしています。
+- 開発用インストールのため、現行ビルドは `debuggable` です。配布用 APK を作る場合は無効にしてください。
 
 ## ライセンス・謝辞
 Apache License 2.0（詳細は [LICENSE](LICENSE) および [THIRD-PARTY.md](THIRD-PARTY.md) を参照してください）。

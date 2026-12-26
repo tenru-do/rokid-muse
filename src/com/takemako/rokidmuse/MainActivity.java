@@ -2,15 +2,22 @@ package com.takemako.rokidmuse;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.GradientDrawable;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
 import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -24,8 +31,16 @@ import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.RelativeSizeSpan;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -40,51 +55,133 @@ public class MainActivity extends Activity
         implements MuseCloudClient.Listener,
                 BlePairManager.Listener,
                 VoiceRecorder.Listener,
+                BluetoothAudioCapture.Listener,
                 TtsPlayer.Listener {
 
     private static final String TAG = "RokidMuseUI";
 
-    private static final int ACTION_TALK = 0;
-    private static final int ACTION_SCROLL = 1;
-    private static final int ACTION_SPEAKER = 2;
-    private static final int ACTION_MENU = 3;
-    private static final int ACTION_COUNT = 4;
+    private static final int ACTION_CAM = 0;
+    private static final int ACTION_READ = 1;
+    private static final int ACTION_PLAY = 2;
+    private static final int ACTION_BT30 = 3;
+    private static final int ACTION_NAV = 4;
+    private static final int ACTION_TOPIC = 5;
+    private static final int ACTION_KEEP = 6;
+    private static final int ACTION_VOICE = 7;
+    private static final int ACTION_SET = 8;
+    private static final int ACTION_COUNT = 9;
+    private static final int REQ_CAMERA = 101;
+    private static final int REQ_PLAYBACK = 102;
 
     private CredentialStore store;
     private MuseCloudClient cloud;
     private BlePairManager pairManager;
     private VoiceRecorder recorder;
+    private BluetoothAudioCapture bluetoothAudio;
     private TtsPlayer tts;
+    private GlassesCamera camera;
+    private LokiHealthClient healthClient;
+    private MediaProjectionManager projectionManager;
+    private MediaProjection mediaProjection;
+    private String healthCompact = "";
+    private long healthUpdatedAt = 0L;
+    private org.json.JSONObject healthEnergy;
+    private org.json.JSONObject weatherJson;
+    private org.json.JSONObject scheduleJson;
+    private org.json.JSONObject transitJson;
+    private boolean healthPollInFlight;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private LinearLayout rootLayout;
+    private LinearLayout topRow;
+    private LinearLayout infoCol;
     private TextView headerView;
     private MuseHudView hudView;
     private TextView statusView;
+    private View dividerView;
     private ScrollView chatScroll;
     private TextView chatView;
     private TextView menuView;
     private LinearLayout actionBar;
     private final TextView[] actionButtons = new TextView[ACTION_COUNT];
     private TextView hintView;
+    private List<MuseCloudClient.ChatMessage> lastMessages = new ArrayList<>();
 
     private String connectionState = "connecting";
     private boolean ttsSpeaking = false;
     private boolean menuOpen = false;
+    private boolean menuFromHud = false;
     private boolean scrollMode = false;
-    private int actionIndex = ACTION_TALK;
+    private boolean capturing = false;
+    private boolean pendingLook = false;
+    private boolean ambientOn = false;
+    private boolean ambientCapture = false;
+    private boolean ambientAwaitingReply = false;
+    private boolean pendingAmbient = false;
+    private boolean translatingSpeech = false;
+    private boolean chatHidden = false;
+    private boolean keepOn = false;
+    private boolean mediaPlaying = false;
+    private GlassAudioControl.Monitor mediaMonitor;
+    private boolean keepCapturing = false;
+    private int keepCount = 0;
+    private final Runnable keepTick = this::captureKeepFrame;
+    private byte[] pendingAmbientWav;
+    private float pendingAmbientSeconds;
+    private int actionIndex = ACTION_VOICE;
     private int menuIndex = 0;
+    private int menuKind = MENU_MAIN;
+    private JSONArray navPlaces;
+    private JSONArray navRoutes;
+    private String navDestQuery = "";
+    private String navDestName = "";
+    private String navMode = "walking";
     private long lastTapMs = 0L;
+
+    private static final int MENU_MAIN = 0;
+    private static final int MENU_AUDIO = 1;
+    private static final int MENU_NAV = 2;
+    private static final int MENU_PLACES = 3;
+    private static final int MENU_MODES = 4;
+    private static final int MENU_ROUTES = 5;
+    private static final int MENU_TOPIC = 6;
+    private static final int MENU_KEEP = 7;
+
+    private static final long CHAT_IDLE_HIDE_MS = 8000L;
+    private final Runnable ambientTick = this::startAmbientCapture;
+    private final Runnable hideIdleChat = this::hideIdleChatNow;
+    private final Runnable statusTick =
+            new Runnable() {
+                @Override
+                public void run() {
+                    updateHeader();
+                    ui.postDelayed(this, 15000L);
+                }
+            };
+    private final Runnable healthTick =
+            new Runnable() {
+                @Override
+                public void run() {
+                    pollLokiContextAsync();
+                    boolean navigating =
+                            transitJson != null && transitJson.optBoolean("navigationActive", false);
+                    ui.postDelayed(this, navigating ? 5000L : 20000L);
+                }
+            };
+    private final BroadcastReceiver batteryReceiver =
+            new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    updateHeader();
+                }
+            };
 
     private final Runnable animTick =
             new Runnable() {
                 @Override
                 public void run() {
                     if (hudView != null) hudView.tick();
-                    long delay =
-                            (hudView != null && hudView.getMode() == MuseHudView.Mode.IDLE)
-                                    ? 100L
-                                    : 40L;
-                    ui.postDelayed(this, delay);
+                    ui.postDelayed(this, 16L);
                 }
             };
 
@@ -95,6 +192,7 @@ public class MainActivity extends Activity
 
         store = new CredentialStore(this);
         buildUi();
+        applyDisplayMode();
         requestMissingPermissions();
 
         try {
@@ -105,12 +203,29 @@ public class MainActivity extends Activity
 
         tts = new TtsPlayer(this, store, this);
         recorder = new VoiceRecorder(this);
+        bluetoothAudio = new BluetoothAudioCapture(this, this);
+        projectionManager = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        camera = new GlassesCamera(this);
+        healthClient = new LokiHealthClient(this, store);
         pairManager = new BlePairManager(this, store, this);
-        cloud = new MuseCloudClient(store, this);
+        cloud = new MuseCloudClient(this, store, this);
+        mediaMonitor =
+                new GlassAudioControl.Monitor(
+                        this,
+                        (available, playing) ->
+                                ui.post(
+                                        () -> {
+                                            mediaPlaying = playing;
+                                            refreshActionBar();
+                                        }));
+        mediaMonitor.start();
 
         updateHeader();
         refreshActionBar();
         ui.post(animTick);
+        ui.post(statusTick);
+        ui.post(healthTick);
+        registerReceiver(batteryReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         handleStartIntent(getIntent());
     }
 
@@ -122,78 +237,33 @@ public class MainActivity extends Activity
     }
 
     private void handleStartIntent(Intent intent) {
-        if (intent != null && intent.getBooleanExtra("start_pair", false)) {
-            startPairingMode();
-            return;
-        }
-        String testText = intent != null ? intent.getStringExtra("test_text") : null;
-
         JSONObject auth = store.loadAuth();
         if (auth == null || auth.optString("access_token").isEmpty()) {
             startPairingMode();
         } else {
             pairManager.stop();
             cloud.start();
-            if (testText != null && !testText.trim().isEmpty()) {
-                ui.postDelayed(() -> cloud.sendTextMessage(testText.trim()), 3500L);
-            }
         }
     }
 
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
+        rootLayout = root;
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xFF000000);
-        root.setPadding(dp(12), dp(10), dp(12), dp(8));
+        root.setPadding(dp(6), dp(2), dp(6), dp(2));
 
-        // Top header bar
-        headerView = new TextView(this);
-        headerView.setTextColor(0xFF00FF44);
-        headerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        headerView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        headerView.setSingleLine(true);
-        root.addView(
-                headerView,
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        // StopWatch-style pixel character view (centered 192x192 dot-matrix Jollybot)
-        hudView = new MuseHudView(this);
-        LinearLayout.LayoutParams hudLp =
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(148));
-        hudLp.topMargin = dp(2);
-        hudLp.bottomMargin = dp(2);
-        root.addView(hudView, hudLp);
-
-        // Status line
-        statusView = new TextView(this);
-        statusView.setTextColor(0xFF00FF44);
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        statusView.setTypeface(Typeface.DEFAULT_BOLD);
-        statusView.setGravity(Gravity.CENTER_HORIZONTAL);
-        statusView.setText("Muse 起動中...");
-        LinearLayout.LayoutParams stLp =
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT);
-        stLp.bottomMargin = dp(4);
-        root.addView(statusView, stLp);
-
-        // Divider
-        View div = new View(this);
-        div.setBackgroundColor(0xFF006622);
-        root.addView(div, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2));
-
-        // Chat transcript scroll view
+        // Conversation fills the upper display, matching 電脳秘書ロキ.
         chatScroll = new ScrollView(this);
-        chatScroll.setVerticalScrollBarEnabled(true);
+        chatScroll.setVerticalScrollBarEnabled(false);
+        chatScroll.setBackgroundColor(0xFF000000);
         chatView = new TextView(this);
         chatView.setTextColor(0xFF00FF44);
-        chatView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        chatView.setLineSpacing(dp(3), 1.0f);
-        chatView.setPadding(0, dp(6), 0, dp(6));
-        chatView.setText("タップで話しかけられます。\nスワイプで下のボタン切替、ダブルタップで戻る／終了です。");
+        chatView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        chatView.setTypeface(Typeface.DEFAULT);
+        chatView.setLineSpacing(dp(1), 1.0f);
+        chatView.setPadding(dp(2), dp(2), dp(2), dp(2));
+        chatView.setText("");
         chatScroll.addView(
                 chatView,
                 new ScrollView.LayoutParams(
@@ -203,18 +273,17 @@ public class MainActivity extends Activity
                 chatScroll,
                 new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Menu view (hidden by default)
         menuView = new TextView(this);
         menuView.setTextColor(0xFF00FF44);
-        menuView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        menuView.setLineSpacing(dp(6), 1.0f);
-        menuView.setPadding(0, dp(8), 0, dp(8));
+        menuView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        menuView.setLineSpacing(dp(1), 1.0f);
+        menuView.setPadding(0, dp(2), 0, dp(2));
+        menuView.setIncludeFontPadding(false);
         menuView.setVisibility(View.GONE);
         root.addView(
                 menuView,
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0f));
 
-        // Bottom conflict-free action bar (controlled by swipe + tap)
         actionBar = new LinearLayout(this);
         actionBar.setOrientation(LinearLayout.HORIZONTAL);
         actionBar.setGravity(Gravity.CENTER);
@@ -222,27 +291,84 @@ public class MainActivity extends Activity
                 new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT);
-        barLp.topMargin = dp(4);
-        barLp.bottomMargin = dp(3);
+        barLp.topMargin = dp(1);
+        barLp.bottomMargin = dp(2);
         for (int i = 0; i < ACTION_COUNT; i++) {
             TextView btn = new TextView(this);
             btn.setGravity(Gravity.CENTER);
-            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            btn.setTypeface(Typeface.DEFAULT_BOLD);
-            btn.setPadding(dp(4), dp(5), dp(4), dp(5));
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+            btn.setTypeface(Typeface.DEFAULT);
+            btn.setPadding(dp(1), dp(1), dp(1), dp(1));
+            btn.setBackgroundColor(0x00000000);
             btn.setSingleLine(true);
             LinearLayout.LayoutParams blp =
                     new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) blp.leftMargin = dp(4);
             actionButtons[i] = btn;
             actionBar.addView(btn, blp);
         }
         root.addView(actionBar, barLp);
 
-        // Bottom hint bar
+        topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(
+                topRow,
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        hudView = new MuseHudView(this);
+        LinearLayout.LayoutParams hudLp =
+                new LinearLayout.LayoutParams(dp(96), dp(96));
+        hudLp.rightMargin = dp(4);
+        topRow.addView(hudView, hudLp);
+
+        infoCol = new LinearLayout(this);
+        infoCol.setOrientation(LinearLayout.VERTICAL);
+        infoCol.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.addView(
+                infoCol,
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        headerView = new TextView(this);
+        headerView.setTextColor(0xFFCCCCCC);
+        headerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        headerView.setTypeface(Typeface.DEFAULT);
+        headerView.setSingleLine(false);
+        headerView.setMaxLines(5);
+        headerView.setIncludeFontPadding(false);
+        headerView.setLineSpacing(0, 0.80f);
+        headerView.setGravity(Gravity.START);
+        infoCol.addView(
+                headerView,
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        statusView = new TextView(this);
+        statusView.setTextColor(0xFF00FF44);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        statusView.setTypeface(Typeface.DEFAULT);
+        statusView.setGravity(Gravity.START);
+        statusView.setIncludeFontPadding(false);
+        statusView.setSingleLine(true);
+        statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statusView.setText("Muse 起動中...");
+        LinearLayout.LayoutParams stLp =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = dp(1);
+        infoCol.addView(statusView, stLp);
+
+        dividerView = new View(this);
+        dividerView.setBackgroundColor(0xFF006622);
+        dividerView.setVisibility(View.GONE);
+        root.addView(dividerView, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2));
+
         hintView = new TextView(this);
         hintView.setTextColor(0xFF00AA33);
-        hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         hintView.setGravity(Gravity.CENTER_HORIZONTAL);
         hintView.setText("タップ:決定 / スワイプ:切替 / ダブルタップ:戻る");
         root.addView(
@@ -252,6 +378,94 @@ public class MainActivity extends Activity
                         LinearLayout.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
+    }
+
+    private void applyDisplayMode() {
+        boolean compact = store.isCompactDisplay();
+        headerView.setVisibility(View.VISIBLE);
+        headerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 10.5f : 12f);
+        headerView.setGravity(Gravity.START);
+        headerView.setTextColor(compact ? 0xFFCCCCCC : 0xFF00FF44);
+        dividerView.setVisibility(View.GONE);
+        rootLayout.setGravity(Gravity.TOP);
+        rootLayout.setPadding(dp(compact ? 4 : 6), dp(2), dp(compact ? 4 : 6), dp(2));
+
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams hudLp = (LinearLayout.LayoutParams) hudView.getLayoutParams();
+        hudLp.width = dp(compact ? 96 : 112);
+        hudLp.height = dp(compact ? 96 : 112);
+        hudLp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        hudLp.rightMargin = dp(4);
+        hudLp.leftMargin = 0;
+        hudLp.topMargin = 0;
+        hudView.setLayoutParams(hudLp);
+        hudView.setVisibility(menuOpen ? View.GONE : View.VISIBLE);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 11 : 13);
+        statusView.setGravity(Gravity.START);
+
+        LinearLayout.LayoutParams chatLp = (LinearLayout.LayoutParams) chatScroll.getLayoutParams();
+        chatLp.height = 0;
+        chatLp.weight = 1f;
+        chatScroll.setMinimumHeight(0);
+        chatScroll.setLayoutParams(chatLp);
+
+        LinearLayout.LayoutParams menuLp = (LinearLayout.LayoutParams) menuView.getLayoutParams();
+        menuLp.height = 0;
+        menuLp.weight = menuOpen ? 1f : 0f;
+        menuView.setLayoutParams(menuLp);
+        chatView.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12 : 14);
+        chatView.setTypeface(Typeface.DEFAULT);
+        chatView.setLineSpacing(dp(1), 1.0f);
+        chatView.setPadding(0, 0, 0, 0);
+        menuView.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12 : 14);
+        for (TextView btn : actionButtons) {
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 9 : 10);
+            btn.setPadding(dp(0), dp(1), dp(0), dp(1));
+        }
+        hintView.setVisibility(compact ? View.GONE : View.VISIBLE);
+        hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 9 : 10);
+        if (!compact) chatHidden = false;
+        else if (!ttsSpeaking && !audioCapturing() && !capturing && !scrollMode) chatHidden = true;
+        updateViewVisibility();
+        renderChat();
+        rootLayout.requestLayout();
+        if (compact) scheduleChatHide();
+    }
+
+    private void renderChat() {
+        if (chatView == null) return;
+        if (chatHidden && store.isCompactDisplay() && !scrollMode) {
+            chatView.setText("");
+            return;
+        }
+        if (lastMessages == null || lastMessages.isEmpty()) {
+            chatView.setText("");
+            return;
+        }
+        boolean compact = store.isCompactDisplay();
+        StringBuilder sb = new StringBuilder();
+        if (compact) {
+            MuseCloudClient.ChatMessage latestAssistant = null;
+            for (int i = 0; i < lastMessages.size(); i++) {
+                MuseCloudClient.ChatMessage m = lastMessages.get(i);
+                if (!"user".equals(m.role)) latestAssistant = m;
+            }
+            MuseCloudClient.ChatMessage latest = lastMessages.get(lastMessages.size() - 1);
+            if (latestAssistant != null) {
+                sb.append(latestAssistant.text);
+            } else {
+                sb.append(latest.text);
+            }
+        } else {
+            int start = Math.max(0, lastMessages.size() - 6);
+            for (int i = start; i < lastMessages.size(); i++) {
+                MuseCloudClient.ChatMessage m = lastMessages.get(i);
+                if (sb.length() > 0) sb.append("\n\n");
+                sb.append("user".equals(m.role) ? "あなた\n" : "ロキ\n");
+                sb.append(m.text);
+            }
+        }
+        chatView.setText(sb.toString());
     }
 
     private int dp(int v) {
@@ -264,11 +478,14 @@ public class MainActivity extends Activity
                 Build.VERSION.SDK_INT >= 31
                         ? new String[] {
                             Manifest.permission.RECORD_AUDIO,
+                            Manifest.permission.CAMERA,
                             Manifest.permission.BLUETOOTH_ADVERTISE,
                             Manifest.permission.BLUETOOTH_CONNECT,
                             Manifest.permission.BLUETOOTH_SCAN
                         }
-                        : new String[] {Manifest.permission.RECORD_AUDIO};
+                        : new String[] {
+                            Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA
+                        };
         for (String p : perms) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
                 needed.add(p);
@@ -288,34 +505,63 @@ public class MainActivity extends Activity
                             pairManager.isActive()
                                     ? "PAIR"
                                     : ("connected".equals(connectionState) ? "ONLINE" : "WAIT");
-                    headerView.setText("MUSE  |  " + st + "  |  " + net + "  |  " + spk);
+                    String dateTime = HudStatus.dateTimeLine();
+                    String health = HudStatus.healthLine(healthCompact, healthUpdatedAt, healthEnergy);
+                    String weather = LokiSecretary.weatherLine(weatherJson);
+                    String place = LokiSecretary.placeLine(weatherJson, transitJson);
+                    String status =
+                            dateTime
+                                    + "\n"
+                                    + HudStatus.batteryLine(MainActivity.this)
+                                    + "  "
+                                    + wifiShortState()
+                                    + "/"
+                                    + net.replace("NET:", "NET ")
+                                    + "  "
+                                    + st
+                                    + "  "
+                                    + spk
+                                    + "\n"
+                                    + health
+                                    + "\n"
+                                    + weather
+                                    + "\n"
+                                    + place;
+                    SpannableString styled = new SpannableString(status);
+                    styled.setSpan(
+                            new RelativeSizeSpan(1.55f),
+                            0,
+                            dateTime.length(),
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    headerView.setText(styled);
                 });
     }
 
     private void refreshActionBar() {
         ui.post(
                 () -> {
-                    boolean rec = recorder != null && recorder.isRecording();
-                    boolean spk = store.isSpeakerOn();
+                    boolean rec = micRecording();
                     String[] labels =
                             new String[] {
-                                rec ? "■送信" : "🎤話す",
-                                scrollMode ? "読了" : "↕読む",
-                                spk ? "♪ON" : "♪OFF",
-                                "☰設定"
+                                "CAM",
+                                capturing && actionIndex == ACTION_READ ? "READ" : "READ",
+                                mediaPlaying ? "STOP" : "PLAY",
+                                "BT30",
+                                "NAV",
+                                ambientOn ? "STOP" : "TOPIC",
+                                keepOn ? "STOP" : "KEEP",
+                                rec && !ambientCapture ? "SEND" : "VOICE",
+                                "SET"
                             };
                     for (int i = 0; i < ACTION_COUNT; i++) {
                         TextView btn = actionButtons[i];
-                        btn.setText(labels[i]);
                         boolean focused = !menuOpen && (i == actionIndex);
-                        if (focused) {
-                            // High-contrast inverted pill for monochrome green display
-                            btn.setBackgroundColor(0xFF00FF44);
-                            btn.setTextColor(0xFF000000);
-                        } else {
-                            btn.setBackgroundColor(0xFF00260B);
-                            btn.setTextColor(0xFF00BB33);
-                        }
+                        GradientDrawable bg = new GradientDrawable();
+                        bg.setColor(0x00000000);
+                        if (focused) bg.setStroke(Math.max(1, dp(1)), 0xFFFFFFFF);
+                        btn.setBackground(bg);
+                        btn.setText(labels[i]);
+                        btn.setTextColor(focused ? 0xFFFFFFFF : 0xFF5AFF82);
                     }
                     actionBar.setVisibility(menuOpen ? View.GONE : View.VISIBLE);
                     if (menuOpen) {
@@ -324,10 +570,26 @@ public class MainActivity extends Activity
                         hintView.setText("スワイプ:上下スクロール / タップ:戻る");
                     } else if (rec) {
                         hintView.setText("タップ:送信 / ダブルタップ:録音キャンセル");
+                    } else if (capturing) {
+                        hintView.setText("撮影してMuseへ送っています");
+                    } else if (ambientOn) {
+                        hintView.setText(ambientListeningStatus() + " / 周囲で停止");
                     } else {
                         hintView.setText("タップ:実行 / スワイプ:ボタン切替 / ダブルタップ:終了");
                     }
                 });
+    }
+
+    private String wifiShortState() {
+        try {
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifi == null) return "WiFi --";
+            WifiInfo info = wifi.getConnectionInfo();
+            if (info != null && info.getNetworkId() != -1) return "WiFi OK";
+            return "WiFi NC";
+        } catch (Exception e) {
+            return "WiFi --";
+        }
     }
 
     private boolean isNetworkOnline() {
@@ -342,6 +604,89 @@ public class MainActivity extends Activity
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private void pollLokiContextAsync() {
+        if (healthPollInFlight || healthClient == null) return;
+        healthPollInFlight = true;
+        new Thread(
+                        () -> {
+                            try {
+                                LokiHealthClient.Snapshot snapshot = healthClient.fetch();
+                                JSONObject weather = healthClient.fetchJson("weather");
+                                JSONObject schedule = healthClient.fetchJson("today");
+                                JSONObject transit = healthClient.fetchJson("transit");
+                                if (snapshot != null) {
+                                    healthCompact = snapshot.compact;
+                                    healthUpdatedAt = snapshot.time;
+                                    healthEnergy = snapshot.energy;
+                                }
+                                if (weather != null) weatherJson = weather;
+                                if (schedule != null) scheduleJson = schedule;
+                                if (transit != null) transitJson = transit;
+                                if (cloud != null) {
+                                    cloud.setSecretaryContext(
+                                            LokiSecretary.contextBlock(
+                                                    weatherJson,
+                                                    healthCompact,
+                                                    healthUpdatedAt,
+                                                    healthEnergy,
+                                                    scheduleJson,
+                                                    transitJson));
+                                }
+                                updateHeader();
+                            } finally {
+                                healthPollInFlight = false;
+                            }
+                        },
+                        "muse-loki")
+                .start();
+    }
+
+    private void showHealthDetail() {
+        revealChat();
+        chatHidden = false;
+        chatView.setText(LokiSecretary.healthDetail(healthCompact, healthUpdatedAt, healthEnergy));
+        statusView.setText("歩数とカロリー");
+        scheduleChatHide();
+        pollLokiContextAsync();
+    }
+
+    private void showSecretary(String title, String path) {
+        revealChat();
+        chatHidden = false;
+        statusView.setText(title + "を取得中...");
+        new Thread(
+                        () -> {
+                            JSONObject json = healthClient == null ? null : healthClient.fetchJson(path);
+                            String text;
+                            if ("weather".equals(path)) text = LokiSecretary.weatherDetail(json);
+                            else if ("today".equals(path)) text = LokiSecretary.scheduleDetail(json);
+                            else if ("transit".equals(path)) {
+                                if (json != null) transitJson = json;
+                                text = LokiSecretary.navDetail(json, weatherJson);
+                            } else if ("news".equals(path)) text = LokiSecretary.newsDetail(json);
+                            else if ("mail".equals(path)) text = LokiSecretary.mailDetail(json);
+                            else text = LokiSecretary.morningDetail(json);
+                            final String shown = text;
+                            ui.post(
+                                    () -> {
+                                        chatView.setText(shown);
+                                        statusView.setText(title);
+                                        updateHeader();
+                                        scheduleChatHide();
+                                        if (store.isSpeakerOn()
+                                                && cloud != null
+                                                && cloud.isConnected()
+                                                && shown != null
+                                                && shown.indexOf("まだ取得できていません") < 0) {
+                                            cloud.sendTextMessage(
+                                                    "次の内容を、前置きなしで短く日本語で伝えて。\n" + shown);
+                                        }
+                                    });
+                        },
+                        "muse-secretary")
+                .start();
     }
 
     private String wifiSummary() {
@@ -376,10 +721,11 @@ public class MainActivity extends Activity
     private void startPairingMode() {
         menuOpen = false;
         scrollMode = false;
-        actionIndex = ACTION_MENU;
+        actionIndex = ACTION_SET;
         updateViewVisibility();
         tts.cancel();
         recorder.cancel();
+        if (bluetoothAudio != null) bluetoothAudio.cancel();
         cloud.stop();
         hudView.setMode(MuseHudView.Mode.PAIRING);
         statusView.setText("🔗 ペアリング待機中");
@@ -389,12 +735,17 @@ public class MainActivity extends Activity
     }
 
     private void openMenu() {
-        if (recorder.isRecording()) {
+        if (audioCapturing()) {
             recorder.cancel();
+            if (bluetoothAudio != null) bluetoothAudio.cancel();
+            ambientCapture = false;
+            clearPendingAmbientWav();
             hudView.setMode(MuseHudView.Mode.IDLE);
         }
         scrollMode = false;
         menuOpen = true;
+        menuFromHud = false;
+        menuKind = MENU_MAIN;
         menuIndex = 0;
         updateViewVisibility();
         renderMenu();
@@ -403,19 +754,156 @@ public class MainActivity extends Activity
 
     private void closeMenu() {
         menuOpen = false;
+        menuKind = MENU_MAIN;
         updateViewVisibility();
         refreshActionBar();
+        if (ambientOn) scheduleAmbient(800L);
+        scheduleChatHide();
     }
 
     private void updateViewVisibility() {
-        chatScroll.setVisibility(menuOpen ? View.GONE : View.VISIBLE);
-        menuView.setVisibility(menuOpen ? View.VISIBLE : View.GONE);
+        boolean compact = store != null && store.isCompactDisplay();
+        boolean hideChat =
+                menuOpen || (chatHidden && compact && !scrollMode);
+        LinearLayout.LayoutParams chatLp = (LinearLayout.LayoutParams) chatScroll.getLayoutParams();
+        LinearLayout.LayoutParams menuLp = (LinearLayout.LayoutParams) menuView.getLayoutParams();
+        if (menuOpen) {
+            chatScroll.setVisibility(View.GONE);
+            chatLp.height = 0;
+            chatLp.weight = 0f;
+            menuView.setVisibility(View.VISIBLE);
+            menuLp.height = 0;
+            menuLp.weight = 1f;
+        } else {
+            menuView.setVisibility(View.GONE);
+            menuLp.height = 0;
+            menuLp.weight = 0f;
+            // Keep the comment band reserved so the Loki-style HUD stays at the bottom.
+            chatScroll.setVisibility(hideChat ? View.INVISIBLE : View.VISIBLE);
+            chatLp.height = 0;
+            chatLp.weight = 1f;
+        }
+        chatScroll.setLayoutParams(chatLp);
+        menuView.setLayoutParams(menuLp);
+        if (hudView != null) hudView.setVisibility(menuOpen ? View.GONE : View.VISIBLE);
+        if (actionBar != null) actionBar.setVisibility(menuOpen ? View.GONE : View.VISIBLE);
+    }
+
+    private void revealChat() {
+        chatHidden = false;
+        ui.removeCallbacks(hideIdleChat);
+        updateViewVisibility();
+        renderChat();
+    }
+
+    private void scheduleChatHide() {
+        ui.removeCallbacks(hideIdleChat);
+        if (store == null || !store.isCompactDisplay()) return;
+        if (scrollMode || menuOpen || ttsSpeaking || translatingSpeech) return;
+        if (audioCapturing() || capturing) return;
+        ui.postDelayed(hideIdleChat, CHAT_IDLE_HIDE_MS);
+    }
+
+    private void hideIdleChatNow() {
+        if (store == null || !store.isCompactDisplay()) return;
+        if (scrollMode || menuOpen || ttsSpeaking || translatingSpeech
+                || audioCapturing() || capturing) {
+            ui.postDelayed(hideIdleChat, CHAT_IDLE_HIDE_MS);
+            return;
+        }
+        chatHidden = true;
+        updateViewVisibility();
+        renderChat();
     }
 
     private String[] menuItems() {
+        if (menuKind == MENU_AUDIO) {
+            return new String[] {
+                "再生 / 一時停止",
+                "次の曲",
+                "前の曲",
+                "Bluetooth 30秒送り",
+                "Bluetooth 30秒戻し",
+                "再生アプリ 30秒送り",
+                "再生アプリ 30秒戻し",
+                "音量を上げる",
+                "音量を下げる",
+                "戻る"
+            };
+        }
+        if (menuKind == MENU_TOPIC) {
+            return new String[] {
+                "朝のまとめ",
+                "今日の天気",
+                "今日の予定",
+                "ニュース",
+                "メール",
+                "歩数とカロリー",
+                "ナビと交通",
+                "AMB：Bluetooth再生音",
+                "AMB：聴覚",
+                "AMB：視覚",
+                "AMB：視覚と聴覚",
+                ambientOn ? "TOPIC・AMBを停止" : "いまの周囲入力でAMB開始",
+                "戻る"
+            };
+        }
+        if (menuKind == MENU_KEEP) {
+            return new String[] {
+                keepOn ? "連続撮影を停止" : "開始：5秒間隔",
+                "保存枚数を表示",
+                "戻る"
+            };
+        }
+        if (menuKind == MENU_NAV) {
+            return new String[] {
+                "案内の状態",
+                "登録地点から開始",
+                "今日の予定の場所へ",
+                "一時停止",
+                "現在地から再開",
+                "案内を終了",
+                "ナビ表示を再開",
+                "戻る"
+            };
+        }
+        if (menuKind == MENU_PLACES) {
+            ArrayList<String> labels = new ArrayList<>();
+            if (navPlaces != null) {
+                for (int i = 0; i < navPlaces.length(); i++) {
+                    JSONObject place = navPlaces.optJSONObject(i);
+                    if (place == null) continue;
+                    String name = place.optString("name", "").trim();
+                    if (name.isEmpty()) continue;
+                    String kind = place.optString("kind", "");
+                    labels.add(("home".equals(kind) ? "自宅 " : "work".equals(kind) ? "職場 " : "") + name);
+                }
+            }
+            labels.add("戻る");
+            return labels.toArray(new String[0]);
+        }
+        if (menuKind == MENU_MODES) {
+            return new String[] {"徒歩", "自転車", "車", "公共交通", "戻る"};
+        }
+        if (menuKind == MENU_ROUTES) {
+            ArrayList<String> labels = new ArrayList<>();
+            if (navRoutes != null) {
+                for (int i = 0; i < navRoutes.length(); i++) {
+                    JSONObject route = navRoutes.optJSONObject(i);
+                    labels.add(route == null ? "経路" : route.optString("label", "経路 " + (i + 1)));
+                }
+            }
+            labels.add("戻る");
+            return labels.toArray(new String[0]);
+        }
         boolean spk = store.isSpeakerOn();
         return new String[] {
             "スピーカー読み上げ: " + (spk ? "ON → OFF" : "OFF → ON"),
+            "表示モード: " + (store.isCompactDisplay() ? "コンパクト → 全画面" : "全画面 → コンパクト"),
+            "周囲の入力: " + CredentialStore.ambientModeLabel(store.getAmbientMode()),
+            "音楽操作",
+            "ナビ操作",
+            "KEEP連続撮影",
             "Museクラウドへ再接続",
             "Wi-Fi / ネットワーク状態確認",
             "Muse BLEペアリング開始",
@@ -426,45 +914,511 @@ public class MainActivity extends Activity
 
     private void renderMenu() {
         String[] items = menuItems();
-        StringBuilder sb = new StringBuilder("【設定メニュー】\n\n");
-        for (int i = 0; i < items.length; i++) {
+        int visible = 8;
+        int start = Math.max(0, Math.min(menuIndex - 3, items.length - visible));
+        int end = Math.min(items.length, start + visible);
+        String title =
+                menuKind == MENU_AUDIO
+                        ? "【音楽操作】"
+                        : menuKind == MENU_NAV
+                                ? "【ナビ操作】"
+                                : menuKind == MENU_PLACES
+                                        ? "【目的地】"
+                                        : menuKind == MENU_MODES
+                                                ? "【移動手段】"
+                                                : menuKind == MENU_ROUTES
+                                                        ? "【経路】"
+                                                        : menuKind == MENU_TOPIC
+                                                                ? "【TOPIC】"
+                                                                : menuKind == MENU_KEEP
+                                                                        ? "【KEEP】"
+                                                                        : "【設定メニュー】";
+        StringBuilder sb = new StringBuilder(title + "\n\n");
+        if (start > 0) sb.append("  …\n");
+        for (int i = start; i < end; i++) {
             sb.append(i == menuIndex ? "▶ " : "　 ");
             sb.append(items[i]).append("\n");
         }
+        if (end < items.length) sb.append("  …\n");
         menuView.setText(sb.toString());
     }
 
     private void activateMenuItem() {
         int idx = menuIndex;
+        if (menuKind != MENU_MAIN) {
+            activateSubMenu(idx);
+            return;
+        }
         closeMenu();
         switch (idx) {
             case 0:
                 toggleSpeaker();
                 break;
             case 1:
+                boolean compact = !store.isCompactDisplay();
+                store.setCompactDisplay(compact);
+                applyDisplayMode();
+                statusView.setText(compact ? "コンパクト表示" : "全画面表示");
+                refreshActionBar();
+                break;
+            case 2:
+                String nextMode = store.cycleAmbientMode();
+                statusView.setText("周囲の入力: " + CredentialStore.ambientModeLabel(nextMode));
+                refreshActionBar();
+                break;
+            case 3:
+                openMenuKind(MENU_AUDIO);
+                break;
+            case 4:
+                openMenuKind(MENU_NAV);
+                break;
+            case 5:
+                openMenuKind(MENU_KEEP);
+                break;
+            case 6:
                 pairManager.stop();
-                actionIndex = ACTION_TALK;
+                actionIndex = ACTION_SET;
                 cloud.reconnect();
                 updateHeader();
                 refreshActionBar();
                 break;
-            case 2:
+            case 7:
+                revealChat();
                 chatView.setText("【ネットワーク状態】\n\n" + wifiSummary());
                 statusView.setText("ネットワーク確認");
                 updateHeader();
                 break;
-            case 3:
+            case 8:
                 startPairingMode();
                 break;
-            case 4:
-                actionIndex = ACTION_TALK;
+            case 9:
+                actionIndex = ACTION_SET;
                 refreshActionBar();
                 break;
-            case 5:
+            case 10:
                 finish();
                 break;
             default:
                 break;
+        }
+    }
+
+    private void openMenuKind(int kind) {
+        menuOpen = true;
+        menuKind = kind;
+        menuIndex = 0;
+        updateViewVisibility();
+        renderMenu();
+        refreshActionBar();
+    }
+
+    private int parentMenuKind() {
+        if (menuKind == MENU_PLACES) return MENU_NAV;
+        if (menuKind == MENU_MODES) return MENU_PLACES;
+        if (menuKind == MENU_ROUTES) return MENU_MODES;
+        if (menuKind == MENU_TOPIC || menuKind == MENU_KEEP || menuKind == MENU_AUDIO || menuKind == MENU_NAV) {
+            return MENU_MAIN;
+        }
+        return MENU_MAIN;
+    }
+
+    private void activateSubMenu(int idx) {
+        String[] items = menuItems();
+        if (idx < 0 || idx >= items.length) return;
+        if ("戻る".equals(items[idx])) {
+            openMenuKind(parentMenuKind());
+            return;
+        }
+        if (menuKind == MENU_AUDIO) {
+            activateAudioItem(idx);
+            return;
+        }
+        if (menuKind == MENU_NAV) {
+            activateNavItem(idx);
+            return;
+        }
+        if (menuKind == MENU_PLACES) {
+            chooseNavPlace(idx);
+            return;
+        }
+        if (menuKind == MENU_MODES) {
+            chooseNavMode(idx);
+            return;
+        }
+        if (menuKind == MENU_ROUTES) {
+            chooseNavRoute(idx);
+            return;
+        }
+        if (menuKind == MENU_TOPIC) {
+            activateTopicItem(idx);
+            return;
+        }
+        if (menuKind == MENU_KEEP) {
+            activateKeepItem(idx);
+        }
+    }
+
+    private void activateTopicItem(int idx) {
+        if (idx == 0) {
+            closeMenu();
+            showSecretary("朝のまとめ", "morning");
+        } else if (idx == 1) {
+            closeMenu();
+            showSecretary("今日の天気", "weather");
+        } else if (idx == 2) {
+            closeMenu();
+            showSecretary("今日の予定", "today");
+        } else if (idx == 3) {
+            closeMenu();
+            showSecretary("ニュース", "news");
+        } else if (idx == 4) {
+            closeMenu();
+            showSecretary("メール", "mail");
+        } else if (idx == 5) {
+            closeMenu();
+            showHealthDetail();
+        } else if (idx == 6) {
+            closeMenu();
+            showSecretary("ナビと交通", "transit");
+        } else if (idx == 7) {
+            startAmbientMode("bluetooth");
+        } else if (idx == 8) {
+            startAmbientMode("hearing");
+        } else if (idx == 9) {
+            startAmbientMode("vision");
+        } else if (idx == 10) {
+            startAmbientMode("both");
+        } else if (idx == 11) {
+            closeMenu();
+            if (ambientOn) setAmbient(false);
+            else setAmbient(true);
+        }
+    }
+
+    private void activateKeepItem(int idx) {
+        if (idx == 0) {
+            closeMenu();
+            setKeep(!keepOn);
+        } else if (idx == 1) {
+            closeMenu();
+            revealChat();
+            chatView.setText("【KEEP】\n保存枚数 " + keepPhotoCount() + "\n間隔 5秒");
+            statusView.setText(keepOn ? "KEEP連続撮影中" : "KEEP停止中");
+        }
+    }
+
+    private void startAmbientMode(String mode) {
+        store.setAmbientMode(mode);
+        closeMenu();
+        setAmbient(true);
+        statusView.setText("周囲の入力: " + CredentialStore.ambientModeLabel(mode));
+    }
+
+    private void activateAudioItem(int idx) {
+        if (idx == 0) runGlassAudio("toggle", 0);
+        else if (idx == 1) runGlassAudio("next", 0);
+        else if (idx == 2) runGlassAudio("previous", 0);
+        else if (idx == 3) runGlassAudio("seek", 30000);
+        else if (idx == 4) runGlassAudio("seek", -30000);
+        else if (idx == 5) seekPhoneMedia(30000);
+        else if (idx == 6) seekPhoneMedia(-30000);
+        else if (idx == 7) {
+            GlassAudioControl.adjustVolume(this, 1, (ok, message) -> statusView.setText(message));
+        } else if (idx == 8) {
+            GlassAudioControl.adjustVolume(this, -1, (ok, message) -> statusView.setText(message));
+        }
+    }
+
+    private void activateNavItem(int idx) {
+        if (idx == 0) {
+            closeMenu();
+            showSecretary("ナビと交通", "transit");
+        } else if (idx == 1) {
+            loadNavPlaces(false);
+        } else if (idx == 2) {
+            loadNavPlaces(true);
+        } else if (idx == 3) {
+            runNavAction("pause_guidance");
+        } else if (idx == 4) {
+            runNavAction("resume_guidance");
+        } else if (idx == 5) {
+            runNavAction("stop");
+        } else if (idx == 6) {
+            runNavPath("ナビ表示", "navigation_hud?action=show");
+        }
+    }
+
+    private void runGlassAudio(String action, long delta) {
+        statusView.setText("音楽を操作中...");
+        GlassAudioControl.execute(
+                this,
+                action,
+                delta,
+                (ok, message) ->
+                        ui.post(
+                                () -> {
+                                    statusView.setText(
+                                            message == null || message.isEmpty()
+                                                    ? (ok ? "音楽操作を送りました" : "音楽操作できません")
+                                                    : message);
+                                    if (mediaMonitor != null) mediaMonitor.refresh();
+                                    refreshActionBar();
+                                }));
+    }
+
+    private void seekPhoneMedia(long delta) {
+        statusView.setText("再生アプリを確認中...");
+        new Thread(
+                        () -> {
+                            JSONObject sessions =
+                                    healthClient == null ? null : healthClient.fetchJson("media_sessions");
+                            String session = "";
+                            String app = "";
+                            JSONArray rows = sessions == null ? null : sessions.optJSONArray("sessions");
+                            if (rows != null) {
+                                for (int i = 0; i < rows.length(); i++) {
+                                    JSONObject row = rows.optJSONObject(i);
+                                    if (row != null
+                                            && row.optBoolean("seek")
+                                            && !row.optString("id").isEmpty()) {
+                                        session = row.optString("id");
+                                        app = row.optString("app");
+                                        break;
+                                    }
+                                }
+                            }
+                            JSONObject result = null;
+                            if (!session.isEmpty() && healthClient != null) {
+                                try {
+                                    JSONObject request =
+                                            new JSONObject()
+                                                    .put("requestId", UUID.randomUUID().toString())
+                                                    .put("session", session)
+                                                    .put("delta", delta)
+                                                    .put("createdAt", System.currentTimeMillis());
+                                    result =
+                                            healthClient.postForm(
+                                                    "media_seek",
+                                                    "request=" + LokiHealthClient.encode(request.toString()));
+                                } catch (Exception ignored) {
+                                }
+                            }
+                            final String message =
+                                    result != null
+                                            ? result.optString("message", "再生位置を確認してください")
+                                            : sessions == null
+                                                    ? "スマホのロキに接続できません。"
+                                                    : sessions.optString(
+                                                            "message", "30秒送りできる再生アプリがありません。");
+                            final String prefix = app.isEmpty() ? "" : app + "：";
+                            ui.post(() -> statusView.setText(prefix + message));
+                        },
+                        "muse-media")
+                .start();
+    }
+
+    private void loadNavPlaces(boolean calendar) {
+        statusView.setText(calendar ? "予定の場所を取得中..." : "登録地点を取得中...");
+        new Thread(
+                        () -> {
+                            JSONObject json =
+                                    healthClient == null
+                                            ? null
+                                            : healthClient.fetchJson(
+                                                    calendar
+                                                            ? "navigation_calendar?day=0"
+                                                            : "navigation_places");
+                            JSONArray items =
+                                    json == null
+                                            ? null
+                                            : json.optJSONArray(calendar ? "items" : "places");
+                            ui.post(
+                                    () -> {
+                                        navPlaces = items;
+                                        if (items == null || items.length() == 0) {
+                                            statusView.setText(
+                                                    json == null
+                                                            ? "スマホのロキに接続できません。"
+                                                            : json.optString(
+                                                                    "message", "選べる目的地がありません。"));
+                                            return;
+                                        }
+                                        if (calendar) {
+                                            JSONArray places = new JSONArray();
+                                            for (int i = 0; i < items.length(); i++) {
+                                                JSONObject item = items.optJSONObject(i);
+                                                if (item == null || !item.optBoolean("available", true)) {
+                                                    continue;
+                                                }
+                                                try {
+                                                    places.put(
+                                                            new JSONObject()
+                                                                    .put(
+                                                                            "name",
+                                                                            item.optString(
+                                                                                    "title",
+                                                                                    item.optString(
+                                                                                            "label", "予定")))
+                                                                    .put(
+                                                                            "query",
+                                                                            item.optString("location", "")));
+                                                } catch (Exception ignored) {
+                                                }
+                                            }
+                                            navPlaces = places;
+                                        }
+                                        openMenuKind(MENU_PLACES);
+                                    });
+                        },
+                        "muse-nav-places")
+                .start();
+    }
+
+    private void chooseNavPlace(int idx) {
+        if (navPlaces == null) return;
+        int seen = -1;
+        for (int i = 0; i < navPlaces.length(); i++) {
+            JSONObject place = navPlaces.optJSONObject(i);
+            if (place == null || place.optString("name", "").trim().isEmpty()) continue;
+            seen++;
+            if (seen == idx) {
+                navDestName = place.optString("name", "").trim();
+                navDestQuery = place.optString("query", navDestName).trim();
+                if (navDestQuery.isEmpty()) navDestQuery = navDestName;
+                openMenuKind(MENU_MODES);
+                return;
+            }
+        }
+    }
+
+    private void chooseNavMode(int idx) {
+        if (idx == 0) navMode = "walking";
+        else if (idx == 1) navMode = "bicycling";
+        else if (idx == 2) navMode = "driving";
+        else if (idx == 3) navMode = "transit";
+        else return;
+        if ("transit".equals(navMode)) {
+            loadNavRoutes();
+            return;
+        }
+        startNav(null);
+    }
+
+    private void loadNavRoutes() {
+        statusView.setText("経路候補を取得中...");
+        new Thread(
+                        () -> {
+                            String path =
+                                    "navigation_routes?destination="
+                                            + LokiHealthClient.encode(navDestQuery)
+                                            + "&name="
+                                            + LokiHealthClient.encode(navDestName)
+                                            + "&mode=transit";
+                            JSONObject json = healthClient == null ? null : healthClient.fetchJson(path);
+                            JSONArray choices = json == null ? null : json.optJSONArray("choices");
+                            ui.post(
+                                    () -> {
+                                        navRoutes = choices;
+                                        if (choices == null || choices.length() == 0) {
+                                            statusView.setText(
+                                                    json == null
+                                                            ? "経路候補を取得できません。"
+                                                            : json.optString("error", "経路候補がありません。"));
+                                            return;
+                                        }
+                                        openMenuKind(MENU_ROUTES);
+                                    });
+                        },
+                        "muse-nav-routes")
+                .start();
+    }
+
+    private void chooseNavRoute(int idx) {
+        if (navRoutes == null || idx < 0 || idx >= navRoutes.length()) return;
+        JSONObject route = navRoutes.optJSONObject(idx);
+        if (route == null) return;
+        startNav(route.optString("id", ""));
+    }
+
+    private void startNav(String routeChoice) {
+        closeMenu();
+        statusView.setText("ナビを開始しています...");
+        new Thread(
+                        () -> {
+                            String path =
+                                    "navigation_start?destination="
+                                            + LokiHealthClient.encode(navDestQuery)
+                                            + "&name="
+                                            + LokiHealthClient.encode(navDestName)
+                                            + "&mode="
+                                            + navMode
+                                            + "&id="
+                                            + UUID.randomUUID();
+                            if (routeChoice != null && !routeChoice.isEmpty()) {
+                                path += "&routeChoice=" + LokiHealthClient.encode(routeChoice);
+                            }
+                            JSONObject json = healthClient == null ? null : healthClient.fetchJson(path);
+                            ui.post(
+                                    () -> {
+                                        boolean ok = json != null && json.optBoolean("ok", false);
+                                        statusView.setText(
+                                                json == null
+                                                        ? "ナビを開始できません。スマホのロキを確認してください。"
+                                                        : json.optString(
+                                                                "message",
+                                                                ok ? "案内を開始しました" : "ナビを開始できませんでした"));
+                                        pollLokiContextAsync();
+                                    });
+                        },
+                        "muse-nav-start")
+                .start();
+    }
+
+    private void runNavAction(String action) {
+        runNavPath("ナビ操作", "navigation_action?action=" + action);
+    }
+
+    private void runNavPath(String title, String path) {
+        statusView.setText(title + "中...");
+        new Thread(
+                        () -> {
+                            JSONObject json = healthClient == null ? null : healthClient.fetchJson(path);
+                            ui.post(
+                                    () -> {
+                                        statusView.setText(
+                                                json == null
+                                                        ? title + "できませんでした"
+                                                        : json.optString("message", title + "を送りました"));
+                                        pollLokiContextAsync();
+                                    });
+                        },
+                        "muse-nav-action")
+                .start();
+    }
+
+    private void handleSpokenControl(String transcript) {
+        String text = transcript == null ? "" : transcript.replaceAll("[\\s　]", "");
+        if (text.contains("音楽") || text.contains("曲") || text.contains("Bluetooth") || text.contains("ブルートゥース")) {
+            if (text.contains("30秒") && (text.contains("戻") || text.contains("もど"))) {
+                runGlassAudio("seek", -30000);
+            } else if (text.contains("30秒")
+                    && (text.contains("送") || text.contains("先") || text.contains("飛ば"))) {
+                runGlassAudio("seek", 30000);
+            } else if (text.contains("次")) {
+                runGlassAudio("next", 0);
+            } else if (text.contains("前")) {
+                runGlassAudio("previous", 0);
+            } else if (text.contains("止め") || text.contains("停止") || text.contains("一時停止")) {
+                runGlassAudio("pause", 0);
+            } else if (text.contains("再生") || text.contains("再開") || text.contains("かけて")) {
+                runGlassAudio("play", 0);
+            }
+        }
+        if (text.contains("ナビ")
+                && (text.contains("止め") || text.contains("終了") || text.contains("停止"))) {
+            runNavAction("stop");
+        } else if (text.contains("ナビ") && (text.contains("再開") || text.contains("続け"))) {
+            runNavAction("resume_guidance");
         }
     }
 
@@ -478,6 +1432,7 @@ public class MainActivity extends Activity
     }
 
     private void handleTalkAction() {
+        revealChat();
         if (pairManager.isActive()) {
             statusView.setText("ペアリング待機中（☰設定で操作可）");
             return;
@@ -485,7 +1440,7 @@ public class MainActivity extends Activity
         if (ttsSpeaking) {
             tts.cancel();
         }
-        if (recorder.isRecording()) {
+        if (micRecording()) {
             statusView.setText("🎤 録音終了・Museへ送信中...");
             hudView.setMode(MuseHudView.Mode.THINKING);
             recorder.stopAndSend();
@@ -498,7 +1453,7 @@ public class MainActivity extends Activity
             updateHeader();
             return;
         }
-        if (cloud.isSending()) {
+        if (cloud.isSending() || capturing || ambientCapture) {
             statusView.setText("送信中です。しばらくお待ちください...");
             return;
         }
@@ -517,36 +1472,197 @@ public class MainActivity extends Activity
             activateMenuItem();
             return;
         }
-        if (recorder.isRecording()) {
+        if (audioCapturing()) {
+            if (ambientCapture) {
+                if (actionIndex == ACTION_TOPIC) setAmbient(false);
+                else statusView.setText("周囲の音を聞いています");
+                return;
+            }
             handleTalkAction();
+            return;
+        }
+        if (capturing) {
             return;
         }
         if (scrollMode) {
             scrollMode = false;
-            actionIndex = ACTION_TALK;
+            actionIndex = ACTION_VOICE;
             statusView.setText("オンライン（タップして話す）");
+            updateViewVisibility();
+            renderChat();
             refreshActionBar();
+            scheduleChatHide();
             return;
         }
 
         switch (actionIndex) {
-            case ACTION_TALK:
+            case ACTION_CAM:
+                handleCamAction();
+                break;
+            case ACTION_READ:
+                handleLookAction();
+                break;
+            case ACTION_PLAY:
+                runGlassAudio("toggle", 0);
+                break;
+            case ACTION_BT30:
+                skipMediaForward();
+                break;
+            case ACTION_NAV:
+                openHudMenu(MENU_NAV);
+                break;
+            case ACTION_TOPIC:
+                if (ambientOn) setAmbient(false);
+                else openHudMenu(MENU_TOPIC);
+                break;
+            case ACTION_KEEP:
+                setKeep(!keepOn);
+                break;
+            case ACTION_VOICE:
                 handleTalkAction();
                 break;
-            case ACTION_SCROLL:
-                scrollMode = true;
-                statusView.setText("↕ スワイプで会話スクロール");
-                refreshActionBar();
-                break;
-            case ACTION_SPEAKER:
-                toggleSpeaker();
-                break;
-            case ACTION_MENU:
+            case ACTION_SET:
                 openMenu();
                 break;
             default:
                 break;
         }
+    }
+
+    private void handleCamAction() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage("com.example.rokidzoomcamera");
+            if (launch == null) {
+                launch = new Intent();
+                launch.setComponent(
+                        new ComponentName(
+                                "com.example.rokidzoomcamera",
+                                "com.example.rokidzoomcamera.MainActivity"));
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            startActivity(launch);
+            statusView.setText("カメラを開きました");
+        } catch (Exception e) {
+            statusView.setText("カメラアプリがないので撮影します");
+            handleLookAction();
+        }
+    }
+
+    private void skipMediaForward() {
+        statusView.setText("30秒先へ送っています...");
+        GlassAudioControl.execute(
+                this,
+                "seek",
+                30000,
+                (ok, message) ->
+                        ui.post(
+                                () -> {
+                                    if (ok) {
+                                        statusView.setText(
+                                                message == null || message.isEmpty()
+                                                        ? "30秒先へ送りました"
+                                                        : message);
+                                    } else {
+                                        seekPhoneMedia(30000);
+                                    }
+                                }));
+    }
+
+    private void openHudMenu(int kind) {
+        menuFromHud = true;
+        openMenuKind(kind);
+    }
+
+    private void setKeep(boolean enable) {
+        ui.removeCallbacks(keepTick);
+        keepOn = enable;
+        if (!enable) {
+            keepCapturing = false;
+            statusView.setText("KEEPを停止しました  保存 " + keepPhotoCount() + "枚");
+            refreshActionBar();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            keepOn = false;
+            requestPermissions(new String[] {Manifest.permission.CAMERA}, REQ_CAMERA);
+            statusView.setText("カメラ権限を許可してください");
+            refreshActionBar();
+            return;
+        }
+        statusView.setText("KEEP連続撮影開始：5秒間隔");
+        refreshActionBar();
+        ui.post(keepTick);
+    }
+
+    private void captureKeepFrame() {
+        if (!keepOn) return;
+        if (capturing || keepCapturing || (camera != null && camera.isBusy())) {
+            ui.postDelayed(keepTick, 800L);
+            return;
+        }
+        keepCapturing = true;
+        camera.capture(
+                new GlassesCamera.Callback() {
+                    @Override
+                    public void onJpeg(byte[] jpeg) {
+                        ui.post(
+                                () -> {
+                                    keepCapturing = false;
+                                    if (keepOn) {
+                                        saveKeepJpeg(jpeg);
+                                        keepCount = keepPhotoCount();
+                                        statusView.setText("KEEP撮影中  保存 " + keepCount + "枚");
+                                        ui.postDelayed(keepTick, 5000L);
+                                    }
+                                });
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        ui.post(
+                                () -> {
+                                    keepCapturing = false;
+                                    if (keepOn) {
+                                        statusView.setText(message);
+                                        ui.postDelayed(keepTick, 5000L);
+                                    }
+                                });
+                    }
+                });
+    }
+
+    private void saveKeepJpeg(byte[] jpeg) {
+        if (jpeg == null || jpeg.length == 0) return;
+        File dir = new File(getFilesDir(), "keep");
+        if (!dir.exists() && !dir.mkdirs()) return;
+        File[] old = dir.listFiles();
+        if (old != null && old.length >= 400) {
+            Arrays.sort(old);
+            for (int i = 0; i < old.length - 399; i++) {
+                //noinspection ResultOfMethodCallIgnored
+                old[i].delete();
+            }
+        }
+        File outFile = new File(dir, "keep-" + System.currentTimeMillis() + ".jpg");
+        FileOutputStream out = null;
+        try {
+            out = new FileOutputStream(outFile);
+            out.write(jpeg);
+        } catch (Exception ignored) {
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private int keepPhotoCount() {
+        File dir = new File(getFilesDir(), "keep");
+        File[] files = dir.listFiles();
+        return files == null ? 0 : files.length;
     }
 
     private long lastSwipeMs = 0L;
@@ -565,7 +1681,7 @@ public class MainActivity extends Activity
             chatScroll.smoothScrollBy(0, dir * dp(110));
             return;
         }
-        if (recorder.isRecording()) {
+        if (audioCapturing() || capturing) {
             return;
         }
         actionIndex = (actionIndex + dir + ACTION_COUNT) % ACTION_COUNT;
@@ -614,20 +1730,37 @@ public class MainActivity extends Activity
             }
             if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
                 if (menuOpen) {
+                    if (menuKind != MENU_MAIN) {
+                        if (menuFromHud
+                                && (menuKind == MENU_TOPIC
+                                        || menuKind == MENU_NAV
+                                        || menuKind == MENU_KEEP
+                                        || menuKind == MENU_AUDIO)) {
+                            closeMenu();
+                        } else {
+                            openMenuKind(parentMenuKind());
+                        }
+                        return true;
+                    }
                     closeMenu();
                     return true;
                 }
                 if (scrollMode) {
                     scrollMode = false;
-                    actionIndex = ACTION_TALK;
+                    actionIndex = ACTION_VOICE;
                     refreshActionBar();
                     return true;
                 }
-                if (recorder.isRecording()) {
+                if (audioCapturing()) {
+                    boolean wasAmbient = ambientCapture;
                     recorder.cancel();
+                    if (bluetoothAudio != null) bluetoothAudio.cancel();
+                    ambientCapture = false;
+                    clearPendingAmbientWav();
                     hudView.setMode(MuseHudView.Mode.IDLE);
-                    statusView.setText("録音をキャンセルしました");
+                    statusView.setText(wasAmbient ? "周囲の取得をキャンセルしました" : "録音をキャンセルしました");
                     refreshActionBar();
+                    if (wasAmbient && ambientOn) scheduleAmbient(1500L);
                     return true;
                 }
                 if (ttsSpeaking) {
@@ -650,7 +1783,7 @@ public class MainActivity extends Activity
                     connectionState = state;
                     statusView.setText(detail);
                     if ("connected".equals(state)) {
-                        if (!recorder.isRecording() && !ttsSpeaking) {
+                        if (!audioCapturing() && !ttsSpeaking) {
                             hudView.setMode(MuseHudView.Mode.IDLE);
                         }
                     } else if ("connecting".equals(state) || "reconnecting".equals(state)) {
@@ -659,6 +1792,11 @@ public class MainActivity extends Activity
                         hudView.setMode(MuseHudView.Mode.PAIRING);
                     } else {
                         hudView.setMode(MuseHudView.Mode.ERROR);
+                        if (ambientOn) {
+                            ambientAwaitingReply = false;
+                            ambientCapture = false;
+                            scheduleAmbient(8000L);
+                        }
                     }
                     updateHeader();
                     refreshActionBar();
@@ -670,19 +1808,14 @@ public class MainActivity extends Activity
         ui.post(
                 () -> {
                     if (messages.isEmpty()) return;
-                    StringBuilder sb = new StringBuilder();
+                    lastMessages = new ArrayList<>(messages);
                     boolean streaming = false;
                     for (int i = 0; i < messages.size(); i++) {
                         MuseCloudClient.ChatMessage m = messages.get(i);
-                        if (i > 0) sb.append("\n\n");
-                        if ("user".equals(m.role)) {
-                            sb.append("▶ あなた\n").append(m.text);
-                        } else {
-                            sb.append("◆ Muse\n").append(m.text);
-                            if (!m.done) streaming = true;
-                        }
+                        if (!"user".equals(m.role) && !m.done) streaming = true;
                     }
-                    chatView.setText(sb.toString());
+                    revealChat();
+                    if (!streaming) scheduleChatHide();
                     if (!scrollMode) {
                         chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
                     }
@@ -690,7 +1823,7 @@ public class MainActivity extends Activity
                         statusView.setText("Muse が返答中...");
                         hudView.setMode(MuseHudView.Mode.SPEAKING);
                     } else if (!ttsSpeaking
-                            && !recorder.isRecording()
+                            && !audioCapturing()
                             && "connected".equals(connectionState)) {
                         statusView.setText("オンライン（タップして話す）");
                         hudView.setMode(MuseHudView.Mode.IDLE);
@@ -704,25 +1837,108 @@ public class MainActivity extends Activity
                 () -> {
                     statusView.setText("Muse が考え中...");
                     hudView.setMode(MuseHudView.Mode.THINKING);
+                    handleSpokenControl(transcript);
                 });
     }
 
     @Override
-    public void onAssistantReplyDone(String finalText) {
+    public void onAssistantReplyDone(String finalText, String messageId) {
         ui.post(
                 () -> {
-                    if (store.isSpeakerOn()) {
-                        tts.speak(finalText);
-                    } else {
-                        statusView.setText("オンライン（タップして話す）");
+                    if (ambientAwaitingReply) {
+                        ambientAwaitingReply = false;
+                        Log.i(
+                                TAG,
+                                "ambient reply chars="
+                                        + (finalText == null ? 0 : finalText.length())
+                                        + " nothing="
+                                        + isAmbientNothing(finalText));
+                        if (isAmbientNothing(finalText)) {
+                            statusView.setText(ambientOn ? "コメントはありません" : "オンライン（タップして話す）");
+                            hudView.setMode(MuseHudView.Mode.IDLE);
+                            if (ambientOn) scheduleAmbient(8000L);
+                            scheduleChatHide();
+                            return;
+                        }
+                    }
+                    if (!store.isSpeakerOn()) {
+                        translatingSpeech = false;
+                        statusView.setText(
+                                ambientOn ? ambientListeningStatus() : "オンライン（タップして話す）");
                         hudView.setMode(MuseHudView.Mode.IDLE);
+                        if (ambientOn) scheduleAmbient(8000L);
+                        scheduleChatHide();
+                        return;
+                    }
+                    speakReplyText(finalText, messageId);
+                });
+    }
+
+    private void speakReplyText(String finalText, String messageId) {
+        statusView.setText("読み上げを準備中...");
+        hudView.setMode(MuseHudView.Mode.SPEAKING);
+        if (messageId == null || messageId.isEmpty()) {
+            speakFallbackText(finalText);
+            return;
+        }
+        cloud.fetchReplyAudio(
+                messageId,
+                new MuseCloudClient.SpeechCallback() {
+                    @Override
+                    public void onSpeechAudio(byte[] mp3) {
+                        ui.post(
+                                () -> {
+                                    translatingSpeech = false;
+                                    tts.playMp3(mp3, finalText);
+                                });
+                    }
+
+                    @Override
+                    public void onSpeechUnavailable(String reason) {
+                        Log.w(TAG, "Reply audio unavailable: " + reason);
+                        ui.post(() -> speakFallbackText(finalText));
                     }
                 });
+    }
+
+    private void speakFallbackText(String finalText) {
+        if (MuseCloudClient.needsJapaneseSpeech(finalText)) {
+            if (translatingSpeech) {
+                translatingSpeech = false;
+                statusView.setText("英語の読み上げを日本語にできませんでした");
+                hudView.setMode(MuseHudView.Mode.IDLE);
+                if (ambientOn) scheduleAmbient(8000L);
+                scheduleChatHide();
+                return;
+            }
+            if (cloud != null && cloud.isConnected() && !cloud.isSending()) {
+                translatingSpeech = true;
+                statusView.setText("英語を日本語にしています...");
+                hudView.setMode(MuseHudView.Mode.THINKING);
+                cloud.translateForSpeech(finalText);
+                return;
+            }
+            statusView.setText("英語は日本語に訳してから読み上げます");
+            hudView.setMode(MuseHudView.Mode.IDLE);
+            scheduleChatHide();
+            return;
+        }
+        translatingSpeech = false;
+        tts.speak(finalText);
     }
 
     @Override
     public void onAuthExpired() {
         ui.post(this::startPairingMode);
+    }
+
+    @Override
+    public void onAvatarUpdated(MuseAvatar.Pack pack) {
+        ui.post(
+                () -> {
+                    if (hudView != null) hudView.setAvatar(pack);
+                    updateHeader();
+                });
     }
 
     // ---- BlePairManager.Listener ----
@@ -740,7 +1956,7 @@ public class MainActivity extends Activity
     public void onPaired(JSONObject authRecord) {
         ui.post(
                 () -> {
-                    actionIndex = ACTION_TALK;
+                    actionIndex = ACTION_VOICE;
                     statusView.setText("✅ ペアリング完了！Museへ接続します...");
                     chatView.setText("ペアリングが完了しました。\nMuseクラウドへ接続しています...");
                     hudView.setMode(MuseHudView.Mode.CONNECTING);
@@ -769,23 +1985,104 @@ public class MainActivity extends Activity
     }
 
     @Override
-    public void onRecordDone(byte[] wavBytes, float seconds) {
+    public void onRecordDone(byte[] wavBytes, float seconds, boolean ambient) {
         ui.post(
                 () -> {
+                    if (ambient) {
+                        ambientCapture = false;
+                        if (!ambientOn) {
+                            wipeBytes(wavBytes);
+                            return;
+                        }
+                        if (ambientUsesVision()) {
+                            pendingAmbientWav = wavBytes;
+                            pendingAmbientSeconds = seconds;
+                            startAmbientVisionCapture();
+                            return;
+                        }
+                        ambientAwaitingReply = true;
+                        statusView.setText("周囲の音をMuseへ送信中...");
+                        hudView.setMode(MuseHudView.Mode.THINKING);
+                        refreshActionBar();
+                        cloud.sendAmbientObservation(wavBytes, seconds, null);
+                        return;
+                    }
                     statusView.setText(String.format("Museへ送信中 (%.1f秒)...", seconds));
                     hudView.setMode(MuseHudView.Mode.THINKING);
                     refreshActionBar();
+                    cloud.sendVoiceNote(wavBytes, seconds);
                 });
-        cloud.sendVoiceNote(wavBytes, seconds);
+    }
+
+    @Override
+    public void onAmbientQuiet() {
+        ui.post(
+                () -> {
+                    ambientCapture = false;
+                    if (!ambientOn) return;
+                    if (ambientUsesVision()) {
+                        startAmbientVisionCapture();
+                        return;
+                    }
+                    statusView.setText("周囲は静かです");
+                    hudView.setMode(MuseHudView.Mode.IDLE);
+                    refreshActionBar();
+                    scheduleAmbient(6000L);
+                });
+    }
+
+    @Override
+    public void onBluetoothDone(byte[] wavBytes, float seconds) {
+        ui.post(
+                () -> {
+                    ambientCapture = false;
+                    if (!ambientOn) {
+                        wipeBytes(wavBytes);
+                        return;
+                    }
+                    ambientAwaitingReply = true;
+                    statusView.setText("Bluetooth音声をMuseへ送信中...");
+                    hudView.setMode(MuseHudView.Mode.THINKING);
+                    refreshActionBar();
+                    cloud.sendAmbientObservation(wavBytes, seconds, null, true);
+                });
+    }
+
+    @Override
+    public void onBluetoothQuiet() {
+        ui.post(
+                () -> {
+                    ambientCapture = false;
+                    if (!ambientOn) return;
+                    statusView.setText("Bluetoothの音はありません");
+                    hudView.setMode(MuseHudView.Mode.IDLE);
+                    refreshActionBar();
+                    scheduleAmbient(6000L);
+                });
+    }
+
+    @Override
+    public void onBluetoothError(String message) {
+        ui.post(
+                () -> {
+                    ambientCapture = false;
+                    statusView.setText(message);
+                    hudView.setMode(MuseHudView.Mode.IDLE);
+                    refreshActionBar();
+                    if (ambientOn) scheduleAmbient(8000L);
+                });
     }
 
     @Override
     public void onRecordError(String message) {
         ui.post(
                 () -> {
+                    boolean wasAmbient = ambientCapture;
+                    ambientCapture = false;
                     statusView.setText(message);
                     hudView.setMode(MuseHudView.Mode.IDLE);
                     refreshActionBar();
+                    if (wasAmbient && ambientOn) scheduleAmbient(8000L);
                 });
     }
 
@@ -797,11 +2094,19 @@ public class MainActivity extends Activity
                 () -> {
                     ttsSpeaking = speaking;
                     if (speaking) {
+                        revealChat();
                         statusView.setText("♪ Muse が話しています...");
                         hudView.setMode(MuseHudView.Mode.SPEAKING);
-                    } else if (!recorder.isRecording() && "connected".equals(connectionState)) {
-                        statusView.setText("オンライン（タップして話す）");
-                        hudView.setMode(MuseHudView.Mode.IDLE);
+                    } else if (!audioCapturing() && "connected".equals(connectionState)) {
+                        if (ambientOn) {
+                            statusView.setText(ambientListeningStatus());
+                            hudView.setMode(MuseHudView.Mode.IDLE);
+                            scheduleAmbient(5000L);
+                        } else {
+                            statusView.setText("オンライン（タップして話す）");
+                            hudView.setMode(MuseHudView.Mode.IDLE);
+                        }
+                        scheduleChatHide();
                     }
                 });
     }
@@ -809,10 +2114,328 @@ public class MainActivity extends Activity
     @Override
     protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
+        try {
+            unregisterReceiver(batteryReceiver);
+        } catch (Exception ignored) {
+        }
+        keepOn = false;
+        ui.removeCallbacks(keepTick);
+        if (mediaMonitor != null) mediaMonitor.stop();
         recorder.cancel();
+        if (bluetoothAudio != null) bluetoothAudio.cancel();
+        clearPendingAmbientWav();
         pairManager.stop();
         tts.shutdown();
         cloud.shutdown();
+        if (camera != null) camera.release();
+        releaseMediaProjection();
         super.onDestroy();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PLAYBACK) return;
+        if (resultCode != RESULT_OK || data == null || projectionManager == null) {
+            pendingAmbient = false;
+            statusView.setText("再生音の取得が許可されませんでした");
+            return;
+        }
+        releaseMediaProjection();
+        try {
+            mediaProjection = projectionManager.getMediaProjection(resultCode, data);
+            bluetoothAudio.setProjection(mediaProjection);
+            if (pendingAmbient) {
+                pendingAmbient = false;
+                setAmbient(true);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "media projection failed", e);
+            releaseMediaProjection();
+            pendingAmbient = false;
+            statusView.setText("再生音の取得を開始できません");
+        }
+    }
+
+    private void releaseMediaProjection() {
+        bluetoothAudio.setProjection(null);
+        if (mediaProjection != null) {
+            try {
+                mediaProjection.stop();
+            } catch (Exception ignored) {
+            }
+            mediaProjection = null;
+        }
+    }
+
+    private void setAmbient(boolean enable) {
+        ui.removeCallbacks(ambientTick);
+        if (!enable) {
+            ambientOn = false;
+            ambientAwaitingReply = false;
+            if (ambientCapture) {
+                recorder.cancel();
+                if (bluetoothAudio != null) bluetoothAudio.cancel();
+            }
+            ambientCapture = false;
+            capturing = false;
+            clearPendingAmbientWav();
+            statusView.setText("周囲の取得を停止しました");
+            if (!ttsSpeaking && !audioCapturing()) hudView.setMode(MuseHudView.Mode.IDLE);
+            refreshActionBar();
+            return;
+        }
+        if (ambientUsesVision()
+                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingAmbient = true;
+            requestPermissions(new String[] {Manifest.permission.CAMERA}, REQ_CAMERA);
+            statusView.setText("カメラ権限を許可してください");
+            return;
+        }
+        if (ambientUsesBluetooth() && mediaProjection != null) {
+            bluetoothAudio.setProjection(mediaProjection);
+        }
+        ambientOn = true;
+        statusView.setText(ambientListeningStatus());
+        scheduleAmbient(600L);
+        refreshActionBar();
+    }
+
+    private void scheduleAmbient(long delayMs) {
+        ui.removeCallbacks(ambientTick);
+        if (ambientOn) ui.postDelayed(ambientTick, delayMs);
+    }
+
+    private void startAmbientCapture() {
+        if (!ambientOn) return;
+        if (pairManager.isActive()
+                || menuOpen
+                || capturing
+                || ttsSpeaking
+                || ambientCapture
+                || ambientAwaitingReply
+                || audioCapturing()
+                || cloud.isSending()
+                || !cloud.isConnected()) {
+            scheduleAmbient(2500L);
+            return;
+        }
+        ambientCapture = true;
+        statusView.setText(ambientListeningStatus());
+        if (ambientUsesBluetooth()) {
+            hudView.setMode(MuseHudView.Mode.LISTENING);
+            refreshActionBar();
+            bluetoothAudio.startAmbient();
+            return;
+        }
+        if (ambientUsesHearing()) {
+            hudView.setMode(MuseHudView.Mode.LISTENING);
+            refreshActionBar();
+            recorder.startAmbient();
+            return;
+        }
+        startAmbientVisionCapture();
+    }
+
+    private void startAmbientVisionCapture() {
+        if (!ambientOn) {
+            ambientCapture = false;
+            clearPendingAmbientWav();
+            return;
+        }
+        if (camera.isBusy() || capturing) {
+            if (pendingAmbientWav != null) {
+                ambientCapture = true;
+                ui.postDelayed(this::startAmbientVisionCapture, 800L);
+            } else {
+                ambientCapture = false;
+                scheduleAmbient(2500L);
+            }
+            return;
+        }
+        capturing = true;
+        ambientCapture = true;
+        statusView.setText(ambientUsesHearing() ? "周囲の様子を撮影しています" : "周囲を見ています");
+        hudView.setMode(MuseHudView.Mode.THINKING);
+        refreshActionBar();
+        camera.capture(
+                new GlassesCamera.Callback() {
+                    @Override
+                    public void onJpeg(byte[] jpeg) {
+                        ui.post(
+                                () -> {
+                                    capturing = false;
+                                    ambientCapture = false;
+                                    byte[] wav = pendingAmbientWav;
+                                    float seconds = pendingAmbientSeconds;
+                                    pendingAmbientWav = null;
+                                    pendingAmbientSeconds = 0f;
+                                    if (!ambientOn) {
+                                        wipeBytes(jpeg);
+                                        wipeBytes(wav);
+                                        return;
+                                    }
+                                    ambientAwaitingReply = true;
+                                    statusView.setText("周囲の入力をMuseへ送信中...");
+                                    hudView.setMode(MuseHudView.Mode.THINKING);
+                                    refreshActionBar();
+                                    cloud.sendAmbientObservation(wav, seconds, jpeg);
+                                });
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        ui.post(
+                                () -> {
+                                    capturing = false;
+                                    ambientCapture = false;
+                                    byte[] wav = pendingAmbientWav;
+                                    float seconds = pendingAmbientSeconds;
+                                    pendingAmbientWav = null;
+                                    pendingAmbientSeconds = 0f;
+                                    if (ambientOn && wav != null && wav.length > 0) {
+                                        ambientAwaitingReply = true;
+                                        statusView.setText("写真は撮れなかったので音だけ送ります");
+                                        cloud.sendAmbientObservation(wav, seconds, null);
+                                        return;
+                                    }
+                                    wipeBytes(wav);
+                                    statusView.setText(message);
+                                    hudView.setMode(MuseHudView.Mode.IDLE);
+                                    refreshActionBar();
+                                    if (ambientOn) scheduleAmbient(8000L);
+                                });
+                    }
+                });
+    }
+
+    private boolean ambientUsesHearing() {
+        String mode = store.getAmbientMode();
+        return "hearing".equals(mode) || "both".equals(mode);
+    }
+
+    private boolean ambientUsesBluetooth() {
+        return "bluetooth".equals(store.getAmbientMode());
+    }
+
+    private boolean ambientUsesVision() {
+        String mode = store.getAmbientMode();
+        return "vision".equals(mode) || "both".equals(mode);
+    }
+
+    private String ambientListeningStatus() {
+        if (ambientUsesBluetooth()) return "Bluetoothの再生音を聞いています";
+        if (ambientUsesVision() && ambientUsesHearing()) return "周囲を見聞きしています";
+        if (ambientUsesVision()) return "周囲を見ています";
+        return "周囲の音を聞いています";
+    }
+
+    private boolean micRecording() {
+        return recorder != null && recorder.isRecording();
+    }
+
+    private boolean audioCapturing() {
+        return micRecording() || (bluetoothAudio != null && bluetoothAudio.isRecording());
+    }
+
+    private void clearPendingAmbientWav() {
+        wipeBytes(pendingAmbientWav);
+        pendingAmbientWav = null;
+        pendingAmbientSeconds = 0f;
+    }
+
+    private static void wipeBytes(byte[] data) {
+        if (data != null) java.util.Arrays.fill(data, (byte) 0);
+    }
+
+    private static boolean isAmbientNothing(String text) {
+        if (text == null) return true;
+        String compact = text.replaceAll("[\\s　。、！!？?]", "");
+        return compact.isEmpty()
+                || compact.equals("なし")
+                || compact.equals("特になし")
+                || compact.equals("ありません");
+    }
+
+    private void handleLookAction() {
+        revealChat();
+        if (pairManager.isActive()) {
+            statusView.setText("ペアリング待機中（☰設定で操作可）");
+            return;
+        }
+        if (ttsSpeaking) {
+            tts.cancel();
+        }
+        if (audioCapturing()) {
+            statusView.setText("録音中は撮影できません");
+            return;
+        }
+        if (!cloud.isConnected()) {
+            statusView.setText("再接続を試みています...");
+            cloud.reconnect();
+            updateHeader();
+            return;
+        }
+        if (cloud.isSending() || capturing || ambientCapture) {
+            statusView.setText("送信中です。しばらくお待ちください...");
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingLook = true;
+            requestPermissions(new String[] {Manifest.permission.CAMERA}, REQ_CAMERA);
+            statusView.setText("カメラ権限を許可してください");
+            return;
+        }
+        capturing = true;
+        statusView.setText("📷 撮影中...");
+        hudView.setMode(MuseHudView.Mode.THINKING);
+        refreshActionBar();
+        camera.capture(
+                new GlassesCamera.Callback() {
+                    @Override
+                    public void onJpeg(byte[] jpeg) {
+                        ui.post(
+                                () -> {
+                                    capturing = false;
+                                    statusView.setText("画像をMuseへ送信中...");
+                                    hudView.setMode(MuseHudView.Mode.THINKING);
+                                    refreshActionBar();
+                                    cloud.sendImageDescribe(jpeg);
+                                });
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        ui.post(
+                                () -> {
+                                    capturing = false;
+                                    statusView.setText(message);
+                                    hudView.setMode(MuseHudView.Mode.IDLE);
+                                    refreshActionBar();
+                                    if (ambientOn) scheduleAmbient(8000L);
+                                });
+                    }
+                });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_CAMERA) return;
+        boolean granted =
+                grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted && pendingLook) {
+            pendingLook = false;
+            pendingAmbient = false;
+            handleLookAction();
+        } else if (granted && pendingAmbient) {
+            pendingAmbient = false;
+            setAmbient(true);
+        } else {
+            pendingLook = false;
+            pendingAmbient = false;
+            statusView.setText("カメラ権限がないため撮影できません");
+        }
     }
 }

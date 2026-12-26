@@ -27,6 +27,22 @@ final class CredentialStore {
         new File(context.getFilesDir(), "muse-auth.json").delete();
     }
 
+    synchronized JSONObject loadLokiReadSettings() {
+        JSONObject fallback = new JSONObject();
+        try {
+            fallback.put("quizFirst", true);
+            fallback.put("instruction", "");
+        } catch (Exception ignored) {
+        }
+        File f = new File(context.getFilesDir(), "loki-read-settings.json");
+        if (!f.exists()) return fallback;
+        try {
+            return new JSONObject(new String(new AtomicFile(f).readFully(), StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
     synchronized String loadSdkToken() {
         File f = new File(context.getFilesDir(), "sdk-token");
         if (!f.exists()) return "";
@@ -54,6 +70,112 @@ final class CredentialStore {
             writeJson("prefs.json", prefs);
         } catch (Exception ignored) {
         }
+    }
+
+    synchronized boolean isCompactDisplay() {
+        JSONObject prefs = readJson("prefs.json");
+        return prefs != null && "compact".equals(prefs.optString("display_mode", "fullscreen"));
+    }
+
+    synchronized void setCompactDisplay(boolean compact) {
+        try {
+            JSONObject prefs = readJson("prefs.json");
+            if (prefs == null) prefs = new JSONObject();
+            prefs.put("display_mode", compact ? "compact" : "fullscreen");
+            writeJson("prefs.json", prefs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    synchronized String getAmbientMode() {
+        JSONObject prefs = readJson("prefs.json");
+        String mode = prefs == null ? "hearing" : prefs.optString("ambient_mode", "hearing");
+        if ("vision".equals(mode)
+                || "both".equals(mode)
+                || "hearing".equals(mode)
+                || "bluetooth".equals(mode)) {
+            return mode;
+        }
+        return "hearing";
+    }
+
+    synchronized String loadRelayToken() {
+        return readTextFile("bt-relay-token");
+    }
+
+    synchronized String loadLokiBridgeToken() {
+        return readTextFile("loki-bridge-token");
+    }
+
+    synchronized String loadLokiBridgePin() {
+        return readTextFile("loki-bridge-pin").replace(":", "").replace(" ", "").toLowerCase();
+    }
+
+    synchronized String loadLokiPhoneHost() {
+        return readTextFile("loki-phone-host");
+    }
+
+    synchronized void saveLokiPhoneHost(String host) {
+        if (host == null || !host.trim().matches("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+")) return;
+        try {
+            writeTextFile("loki-phone-host", host.trim());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String readTextFile(String name) {
+        File f = new File(context.getFilesDir(), name);
+        if (!f.exists()) return "";
+        try {
+            return new String(new AtomicFile(f).readFully(), StandardCharsets.UTF_8).trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void writeTextFile(String name, String value) throws Exception {
+        AtomicFile file = new AtomicFile(new File(context.getFilesDir(), name));
+        FileOutputStream out = null;
+        try {
+            out = file.startWrite();
+            out.write(value.getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(out);
+        } catch (Exception e) {
+            if (out != null) file.failWrite(out);
+            throw e;
+        }
+    }
+
+    synchronized void setAmbientMode(String mode) {
+        if (!"vision".equals(mode) && !"both".equals(mode) && !"bluetooth".equals(mode)) {
+            mode = "hearing";
+        }
+        try {
+            JSONObject prefs = readJson("prefs.json");
+            if (prefs == null) prefs = new JSONObject();
+            prefs.put("ambient_mode", mode);
+            writeJson("prefs.json", prefs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    synchronized String cycleAmbientMode() {
+        String current = getAmbientMode();
+        String next =
+                "hearing".equals(current)
+                        ? "bluetooth"
+                        : ("bluetooth".equals(current)
+                                ? "vision"
+                                : ("vision".equals(current) ? "both" : "hearing"));
+        setAmbientMode(next);
+        return next;
+    }
+
+    static String ambientModeLabel(String mode) {
+        if ("vision".equals(mode)) return "視覚";
+        if ("both".equals(mode)) return "両方";
+        if ("bluetooth".equals(mode)) return "Bluetooth";
+        return "聴覚";
     }
 
     private JSONObject readJson(String name) {

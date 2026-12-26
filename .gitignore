@@ -1,8 +1,16 @@
 build/
+phone-relay/build/
 deps/
 *.apk
 *.keystore
 local.env
 sdk-token
 tts-config.json
+muse-auth.json
+bt-relay-token
+loki-bridge-token
+loki-bridge-pin
+loki-phone-host
+loki-custom-instructions.txt
+loki-read-settings.json
 .DS_Store
