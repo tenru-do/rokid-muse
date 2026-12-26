@@ -50,6 +50,17 @@ Muse 単体で会話はできます。秘書機能、CAM、Bluetooth 再生音�
 
 配布と導入の詳細は [電脳秘書ロキ](https://github.com/tenru-do/dennou-hisho-loki) を参照してください。HEALBE 補助はカロリー表示を使う場合だけ必要です。
 
+## APK
+
+公開APKは [Releases](https://github.com/tenru-do/rokid-muse/releases) に置きます。
+
+- グラス: `rokid-muse-release.apk`（2,355,757バイト）  
+  SHA-256 `06251ce67dddb3f6b09bccbf534c3885c79b8619f6c9dbda9de38d28d660c312`
+- 任意の Bluetooth 再生音中継: `rokid-muse-relay-release.apk`（16,794バイト）  
+  SHA-256 `d2bf72d016450c21cecf06086ec6599baab43f68d37703ef248121ea42c0901e`
+
+配布APKは `debuggable` を無効にし、開発用の debug 署名とは別のリリース署名です。証明書SHA-256は `7cb5a346c38582146c434e3461ccf8990f92df826ec7643747a88ad0409d8846` です。開発用APKが入っている端末へは、署名が違うため上書きできません。既存アプリを消すと、Muse のペアリング情報やアプリ専用の設定も失います。
+
 ### PC
 
 KEEP 写真の確認・保存・削除は、ロキと同じ PC / タブレットの「写真・会話」画面から行います。スマホのロキで共有を開き、同じ Wi-Fi から接続します。USB 接続時だけ、補助として `pull-keep.ps1` と `keep-console.ps1` も使えます。
@@ -204,7 +215,8 @@ CAM  READ  PLAY  BT90  NAV  TOPIC  KEEP  VOICE  SET
 - 歩数とカロリーはスマホの電脳秘書ロキ経由です。歩数は Health Connect、カロリー収支は HEALBE 連携の最新値を表示します。
 - ナビの案内文と地図はスマホのロキが持つ経路と現在地から描きます。道路地図は OpenStreetMap のタイルを緑の HUD 向けに変換して表示します。表示範囲の地図取得のため、周辺タイル座標が OpenStreetMap へ送られます。Muse 側の Gemini API は使いません。
 - Bluetooth 再生音の中継は同一 LAN 上の共有トークン付き HTTP です。信頼できる自宅 LAN での利用を前提にしています。
-- 開発用インストールのため、現行ビルドは `debuggable` です。配布用 APK を作る場合は無効にしてください。
+- 配布APKは `debuggable` を無効にしています。手元の `build.ps1` は開発用のため、従来どおり debug 署名と `debuggable` のままです。USB の `keep-console.ps1` と `pull-keep.ps1` は、その開発用ビルド向けです。
+- 配布APKの署名鍵とパスワードは、このリポジトリには含めません。
 
 ## ライセンス・謝辞
 Apache License 2.0（詳細は [LICENSE](LICENSE) および [THIRD-PARTY.md](THIRD-PARTY.md) を参照してください）。

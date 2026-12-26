@@ -258,8 +258,7 @@ public final class CaptureService extends Service {
             OutputStream out = client.getOutputStream();
             String request = readHeaders(in);
             String token = loadToken();
-            boolean authorized = token.length() > 0 && request.contains("X-Muse-Token: " + token);
-            if (!authorized) {
+            if (!tokenAuthorized(request, token)) {
                 writeResponse(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.US_ASCII));
                 return;
             }
@@ -295,6 +294,19 @@ public final class CaptureService extends Service {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private static boolean tokenAuthorized(String request, String token) {
+        if (token == null || token.length() < 16 || request == null) return false;
+        String[] lines = request.split("\r\n");
+        for (int i = 1; i < lines.length; i++) {
+            int split = lines[i].indexOf(':');
+            if (split <= 0) continue;
+            String name = lines[i].substring(0, split).trim();
+            String value = lines[i].substring(split + 1).trim();
+            if ("X-Muse-Token".equalsIgnoreCase(name) && token.equals(value)) return true;
+        }
+        return false;
     }
 
     private String loadToken() {

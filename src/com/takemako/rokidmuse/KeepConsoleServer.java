@@ -97,7 +97,13 @@ final class KeepConsoleServer {
                 if (split <= 0) continue;
                 String name = line.substring(0, split).trim().toLowerCase(Locale.US);
                 String value = line.substring(split + 1).trim();
-                if ("content-length".equals(name)) contentLength = Integer.parseInt(value);
+                if ("content-length".equals(name)) {
+                    try {
+                        contentLength = Integer.parseInt(value);
+                    } catch (NumberFormatException ignored) {
+                        return;
+                    }
+                }
                 if ("x-muse-keep-token".equals(name)) token = value;
             }
             byte[] body = readBody(in, contentLength);

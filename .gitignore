@@ -1,5 +1,8 @@
 build/
+build-release/
 phone-relay/build/
+phone-relay/build-release/
+release/
 deps/
 *.apk
 *.keystore
